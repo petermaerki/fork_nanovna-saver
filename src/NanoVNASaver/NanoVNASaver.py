@@ -560,7 +560,7 @@ class NanoVNASaver(QWidget):
         if not self.data.s11:
             return
         min_vswr = min(self.data.s11, key=lambda d: d.vswr)
-        freq_mhz = f"{min_vswr.freq / 1e6:.1f}"
+        freq_mhz = f"{min_vswr.freq / 1e6:.1f}".replace(".", "p")
         ts = strftime("%Y%m%d_%H%M", localtime())
         name = self.inp_antenna_name.text().strip() or "antenna"
         filename = f"{ts}_{name}_{freq_mhz}MHz.s1p"
@@ -698,7 +698,7 @@ class NanoVNASaver(QWidget):
                 f" {format_frequency(min_vswr.freq)}"
             )
             self.s11_min_rl_label.setText(format_gain(min_vswr.gain))
-            freq_mhz = f"{min_vswr.freq / 1e6:.1f}"
+            freq_mhz = f"{min_vswr.freq / 1e6:.1f}".replace(".", "p")
             ts = strftime("%Y%m%d_%H%M", localtime())
             name = self.inp_antenna_name.text().strip() or "antenna"
             self.btn_save_s1p.setText(f"save {ts}_{name}_{freq_mhz}MHz.s1p")

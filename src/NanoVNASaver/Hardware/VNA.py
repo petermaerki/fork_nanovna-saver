@@ -167,6 +167,9 @@ class VNA:
     def resetSweep(self, start: int, stop: int):
         pass
 
+    def set_fast_mode(self, fast: bool) -> None:
+        pass
+
     def _get_running_frequencies(self) -> tuple[int, int]:
         """
         If possible, read frequencies already running

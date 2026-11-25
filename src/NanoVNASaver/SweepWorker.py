@@ -292,14 +292,23 @@ class SweepWorker(QThread):
         logger.debug("Setting sweep range to %d to %d", start, stop)
         self.app.vna.setSweep(start, stop)
 
-        frequencies = self.app.vna.read_frequencies()
-        logger.debug("Read %s frequencies", len(frequencies))
         values11 = self.read_data("data 0")
         values21 = self.read_data("data 1")
-        if not len(frequencies) == len(values11) == len(values21):
-            logger.info("No valid data during this run")
-            frequencies = []
-            values11 = values21 = []
+        expected = self.app.vna.datapoints
+        if not len(values11) == len(values21) == expected:
+            logger.info(
+                "No valid data during this run: got %d/%d values, expected %d",
+                len(values11),
+                len(values21),
+                expected,
+            )
+            return [], [], []
+        # Frequencies are computed from start/stop/datapoints rather than read
+        # from hardware via exec_command("frequencies"). This saves one serial
+        # round-trip per segment. The count check above replaces the former
+        # length equality check against the read-back frequency list.
+        step = (stop - start) / (expected - 1)
+        frequencies = [round(start + i * step) for i in range(expected)]
         return frequencies, values11, values21
 
     def read_data(self, data) -> list[complex]:

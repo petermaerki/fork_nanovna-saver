@@ -365,6 +365,10 @@ class NanoVNASaver(QWidget):
         self.inp_overview_segments = QtWidgets.QLineEdit("200")
         self.inp_overview_segments.setFixedWidth(50)
         overview_segments_layout.addWidget(self.inp_overview_segments)
+        overview_segments_layout.addWidget(QtWidgets.QLabel("Max f MHz:"))
+        self.inp_max_freq_mhz = QtWidgets.QLineEdit("30")
+        self.inp_max_freq_mhz.setFixedWidth(40)
+        overview_segments_layout.addWidget(self.inp_max_freq_mhz)
         overview_segments_layout.addStretch()
         quick_layout.addLayout(overview_segments_layout)
 
@@ -372,6 +376,13 @@ class NanoVNASaver(QWidget):
         btn_sweep_1_30.setMinimumHeight(20)
         btn_sweep_1_30.clicked.connect(self.sweep_0p5_30_mhz)
         quick_layout.addWidget(btn_sweep_1_30)
+
+        self.chk_fast_vna = QtWidgets.QCheckBox("fast_vna")
+        self.chk_fast_vna.setChecked(True)
+        self.chk_fast_vna.toggled.connect(
+            lambda checked: self.vna.set_fast_mode(checked)
+        )
+        quick_layout.addWidget(self.chk_fast_vna)
 
         antenna_name_layout = QtWidgets.QHBoxLayout()
         antenna_name_layout.addWidget(QtWidgets.QLabel("Name:"))
@@ -396,8 +407,12 @@ class NanoVNASaver(QWidget):
 
         def _on_continuous_toggled(checked: bool):
             if checked:
+                try:
+                    max_f = int(self.inp_max_freq_mhz.text()) * 1_000_000
+                except ValueError:
+                    max_f = 30_000_000
                 self.sweep_control.set_start(500_000)
-                self.sweep_control.set_end(30_000_000)
+                self.sweep_control.set_end(max_f)
                 self.sweep_control.set_segments(5)
                 self.sweep.set_logarithmic(True)
                 self.sweep_start()
@@ -548,7 +563,11 @@ class NanoVNASaver(QWidget):
         self._snap_marker1_to_min_swr = True
         self.sweep.set_logarithmic(True)
         self.sweep_control.set_start(500_000)
-        self.sweep_control.set_end(30_000_000)
+        try:
+            max_f = int(self.inp_max_freq_mhz.text()) * 1_000_000
+        except ValueError:
+            max_f = 30_000_000
+        self.sweep_control.set_end(max_f)
         try:
             segments = int(self.inp_overview_segments.text())
         except ValueError:

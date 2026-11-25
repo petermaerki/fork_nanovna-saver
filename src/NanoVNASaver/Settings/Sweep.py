@@ -18,7 +18,6 @@
 #  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import logging
 from enum import Enum
-from math import exp, log
 from threading import Lock
 from typing import Iterator, NamedTuple, Optional
 
@@ -167,15 +166,20 @@ class Sweep:
         ):
             raise ValueError(f"Illegal sweep settings: {self}")
 
-    def _exp_factor(self, index: int) -> float:
-        return exp(
-            log((self.start + self.span) / self.start) / self.segments * index
-        )
-
     def get_index_range(self, index: int) -> tuple[int, int]:
         if self.properties.logarithmic:
-            start = round(self.start * self._exp_factor(index))
-            end = round(self.start * self._exp_factor(index + 1))
+            # Distribute all N = segments×points frequencies evenly in log
+            # space, then slice out segment [index]. This avoids the duplicate
+            # at every segment boundary that the old _exp_factor formula
+            # produced (where end[k] == start[k+1]).
+            #
+            # step = (f_stop/f_start) ^ (1/(N-1))
+            # segment k: start = f_start × step^(k×pts)
+            #             end   = f_start × step^(k×pts + pts-1)
+            N = self.segments * self.points
+            step = (self.end / self.start) ** (1 / max(N - 1, 1))
+            start = round(self.start * step ** (index * self.points))
+            end = round(self.start * step ** (index * self.points + self.points - 1))
         else:
             start = self.start + index * self.points * self.stepsize
             end = start + (self.points - 1) * self.stepsize

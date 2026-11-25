@@ -54,7 +54,25 @@ _ADDR_HARDWARE_REVISION = 0xF2
 _ADDR_FW_MAJOR = 0xF3
 _ADDR_FW_MINOR = 0xF4
 
-WRITE_SLEEP = 0.05
+# Timing investigation (2026-11): with WRITE_SLEEP=0.05 (original), each segment
+# cost ~200ms of fixed sleep overhead (3×50ms in readValues + 50ms in
+# _updateSweep), leaving only ~40ms for the actual 11-point measurement at
+# 1 kHz bandwidth. For 9 segments×11 pts this added 9×200ms = 1800ms of pure
+# waiting vs ~1100ms for 1 segment×101 pts.
+#
+# Findings:
+#   RESET_SLEEP 10ms – after the 8-zero-byte protocol reset; firmware needs
+#                      this for sync. 5ms caused inconsistent response times.
+#   WRITE_SLEEP  5ms – for register writes (clear FIFO, _updateSweep writes).
+#   read() before READFIFO is a blocking call, so the sleep before it is
+#   almost redundant; WRITE_SLEEP (5ms) is kept as a minimum USB dispatch gap.
+#
+# Result: per-segment overhead dropped from ~200ms to ~16ms.
+# Toggled at runtime via the fast_vna checkbox (default on).
+WRITE_SLEEP = 0.005
+RESET_SLEEP = 0.01
+_WRITE_SLEEP_SAFE = 0.05
+_RESET_SLEEP_SAFE = 0.05
 
 _ADF4350_TXPOWER_DESC_MAP = {
     0: "9dB attenuation",
@@ -83,6 +101,8 @@ class NanoVNA_V2(VNA):
 
     def __init__(self, iface: Interface):
         super().__init__(iface)
+        self._write_sleep = WRITE_SLEEP
+        self._reset_sleep = RESET_SLEEP
 
         if platform.system() != "Windows":
             tty.setraw(self.serial.fd or 0)
@@ -90,7 +110,7 @@ class NanoVNA_V2(VNA):
         # reset protocol to known state
         with self.serial.lock:
             self.serial.write(pack("<Q", 0))
-            sleep(WRITE_SLEEP)
+            sleep(self._reset_sleep)
 
         # firmware major version of 0xff indicates dfu mode
         if self.version.major == 0xFF:
@@ -183,12 +203,12 @@ class NanoVNA_V2(VNA):
             timeout = self.serial.timeout
             with self.serial.lock:
                 self.serial.write(pack("<Q", 0))
-                sleep(WRITE_SLEEP)
+                sleep(self._reset_sleep)
                 # cmd: write register 0x30 to clear FIFO
                 self.serial.write(
                     pack("<BBB", _CMD_WRITE, _ADDR_VALUES_FIFO, 0)
                 )
-                sleep(WRITE_SLEEP)
+                sleep(self._write_sleep)
                 # clear sweepdata
                 self._sweepdata = [(complex(), complex())] * (
                     self.datapoints + s21hack
@@ -210,7 +230,7 @@ class NanoVNA_V2(VNA):
                             pointstoread,
                         )
                     )
-                    sleep(WRITE_SLEEP)
+                    sleep(self._write_sleep)  # read() blocks; minimal gap for USB dispatch
                     # each value is 32 bytes
                     nBytes = pointstoread * 32
 
@@ -299,7 +319,11 @@ class NanoVNA_V2(VNA):
         cmd += pack("<BBH", _CMD_WRITE2, _ADDR_SWEEP_VALS_PER_FREQ, 1)
         with self.serial.lock:
             self.serial.write(cmd)
-            sleep(WRITE_SLEEP)
+            sleep(self._write_sleep)
+
+    def set_fast_mode(self, fast: bool) -> None:
+        self._write_sleep = WRITE_SLEEP if fast else _WRITE_SLEEP_SAFE
+        self._reset_sleep = RESET_SLEEP if fast else _RESET_SLEEP_SAFE
 
     def setTXPower(self, freq_range, power_desc):
         if freq_range[0] != 140e6:

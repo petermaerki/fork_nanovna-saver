@@ -10,14 +10,21 @@ from matplotlib.figure import Figure
 from matplotlib.gridspec import GridSpec
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from .vna_scan_peter import _compute_fres_bint, _fit_circle
+from .vna_scan_peter import ScanState, _compute_fres_bint, _fit_circle
 
 if TYPE_CHECKING:
+    from matplotlib.backend_bases import ResizeEvent
+
     from .vna_scan_peter import ScanResult
 
 _BLUE = "#4477cc"
 _RED = "#e63946"
 _GREEN = "#00aa00"
+_STATE_COLORS = {
+    ScanState.INITIAL_SCAN: _RED,
+    ScanState.ZOOM_SCAN: "#ff9900",
+    ScanState.GOOD_SCAN: _GREEN,
+}
 _GRID = "#c7c7c7"
 _BLACK = "#000000"
 _BG = "white"
@@ -51,8 +58,11 @@ class ResonanceCanvas(QWidget):
     """Two-panel live plot: Smith chart (left) and SWR (right).
 
     Layout:
-        row 0: Smith chart | SWR chart   (tall, equal height allocation)
-        row 1: info text   | (empty)     (short strip below Smith)
+        row 0: single-line info text sized to fill the width of both charts
+        row 1: Smith chart | SWR chart (tall, equal height allocation)
+
+    Model colors follow the current scanner state: red for initial scan,
+    orange for zoom scan, green for good scan. The Smith circle is unfilled.
 
     Call *update_plot(result)* from the main thread after each scanner step.
     """
@@ -63,12 +73,13 @@ class ResonanceCanvas(QWidget):
         self._fig.patch.set_facecolor(_BG)
         gs = GridSpec(
             2, 2, figure=self._fig,
-            height_ratios=(4, 1), hspace=0.1, wspace=0.3,
-            left=0.02, right=0.98, top=0.96, bottom=0.02,
+            height_ratios=(1, 19), hspace=0.10, wspace=0.3,
+            left=0.02, right=0.98, top=0.99, bottom=0.12,
         )
-        self._ax_smith = self._fig.add_subplot(gs[0, 0])
-        self._ax_swr   = self._fig.add_subplot(gs[0, 1])
-        self._ax_info = self._fig.add_subplot(gs[1, 0])
+        self._gs = gs
+        self._ax_smith = self._fig.add_subplot(gs[1, 0])
+        self._ax_swr   = self._fig.add_subplot(gs[1, 1])
+        self._ax_info = self._fig.add_subplot(gs[0, :])
         self._ax_info.axis("off")
 
         # Both axes square, top-aligned in their allocated cell
@@ -77,6 +88,7 @@ class ResonanceCanvas(QWidget):
         self._ax_swr.set_anchor("N")
 
         self._canvas = FigureCanvasQTAgg(self._fig)
+        self._canvas.mpl_connect("resize_event", self._on_resize)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._canvas)
@@ -105,7 +117,6 @@ class ResonanceCanvas(QWidget):
 
     def _show_placeholder(self) -> None:
         _smith_lines(self._ax_smith)
-        self._ax_smith.set_title("—", color="#888888", fontsize=9)
         self._ax_swr.set_facecolor(_BG)
         self._ax_swr.text(
             0.5, 0.5, "search resonance not active",
@@ -126,10 +137,10 @@ class ResonanceCanvas(QWidget):
         if result.circle_ok and result.tau_s is not None:
             center, radius = _fit_circle(gamma_corr)
             theta = np.linspace(0, 2 * math.pi, 300)
-            ax.fill(
+            ax.plot(
                 center.real + radius * np.cos(theta),
                 center.imag + radius * np.sin(theta),
-                color=_GREEN, alpha=0.4, zorder=2,
+                color=_STATE_COLORS[result.state_after], linewidth=2.0, zorder=2,
             )
             theta_res = float(np.angle(-center))
             dx = radius * math.cos(theta_res)
@@ -139,10 +150,6 @@ class ResonanceCanvas(QWidget):
                 [center.imag - dy, center.imag + dy],
                 color=_BLUE, linewidth=1.5, zorder=3,
             )
-
-        state = result.state_after.value
-        f_str = f"{result.f_res / 1e6:.4f} MHz" if result.f_res else "—"
-        ax.set_title(f"{state}  {f_str}", fontsize=8, color=_BLACK)
 
     def _draw_swr(self, result: "ScanResult") -> None:
         ax = self._ax_swr
@@ -171,7 +178,8 @@ class ResonanceCanvas(QWidget):
             swr_m = (1.0 + mag_m) / (1.0 - mag_m)
 
             ax.plot(f_dense / 1e6, np.clip(swr_m, 1.0, 10.0),
-                    color=_GREEN, linewidth=2.0, zorder=3)
+                    color=_STATE_COLORS[result.state_after],
+                    linewidth=2.0, zorder=3)
             ax.axvline(f_res / 1e6, color=_BLUE, linewidth=1.2, zorder=4)
 
             # x-axis: show only where the model curve stays within SWR 1–6
@@ -183,7 +191,8 @@ class ResonanceCanvas(QWidget):
             else:
                 ax.set_xlim(grid[0] / 1e6, grid[-1] / 1e6)
         elif result.f_res is not None:
-            ax.axvline(result.f_res / 1e6, color=_GREEN,
+            ax.axvline(result.f_res / 1e6,
+                       color=_STATE_COLORS[result.state_after],
                        linewidth=1.2, linestyle="--", zorder=4)
 
     def _draw_info(self, result: "ScanResult") -> None:
@@ -196,18 +205,55 @@ class ResonanceCanvas(QWidget):
         f_res, bint = _compute_fres_bint(result.grid, gamma_corr)
         q = f_res / bint if bint else float("nan")
         text = (
-            f"f_res  {f_res:.0f} Hz\n"
-            f"Bint    {bint:.0f} Hz\n"
-            f"Q        {q:.1f}"
+            f"f_res {f_res:.0f} Hz   "
+            f"Bint {bint:.0f} Hz   "
+            f"Q {q:.1f}"
         )
         ax.text(
-            0.05, 0.95, text,
+            0.0, 0.5, text,
             transform=ax.transAxes,
-            ha="left", va="top",
-            fontsize=26, fontweight="bold",
+            ha="left", va="center",
+            fontsize=14, fontweight="bold",
             color=_BLUE,
-            fontfamily="monospace",
+            fontfamily="DejaVu Sans",
         )
+        self._fit_info_layout()
+
+    def _on_resize(self, _event: ResizeEvent) -> None:
+        self._fit_info_layout()
+        self._canvas.draw_idle()
+
+    def _fit_info_layout(self) -> None:
+        if not self._ax_info.texts:
+            return
+
+        renderer = self._canvas.get_renderer()
+        text = self._ax_info.texts[0]
+        width = self._ax_info.get_window_extent(renderer).width
+        low, high = 1.0, width * 72 / self._fig.dpi
+        # Font metrics are rounded to pixels, so measure rather than scale once.
+        for _ in range(12):
+            size = (low + high) / 2
+            text.set_fontsize(size)
+            if text.get_window_extent(renderer).width <= width:
+                low = size
+            else:
+                high = size
+        text.set_fontsize(low)
+
+        height = self._fig.bbox.height
+        info_height = text.get_window_extent(renderer).height + 2
+        gap = 4
+        plot_height = max(
+            1, height * (1 - self._gs.bottom) - 4 - info_height - gap
+        )
+        self._gs.set_height_ratios((info_height, plot_height))
+        self._gs.update(
+            top=1 - 4 / height,
+            hspace=2 * gap / (info_height + plot_height),
+        )
+        for ax in (self._ax_info, self._ax_smith, self._ax_swr):
+            ax.set_position(ax.get_subplotspec().get_position(self._fig))
 
     @staticmethod
     def _corrected_gamma(result: "ScanResult") -> np.ndarray:

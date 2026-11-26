@@ -99,7 +99,8 @@ class NanoVnaResonanceScanner(ResonanceScanner):
         self._step_ratio = self._step_ratio_user
 
     def _measure(self) -> tuple[SweepConfig, np.ndarray, np.ndarray]:
-        max_pts = self._app.vna.datapoints
+        """Optimize against device capacity, not the previous segment size."""
+        max_pts = self._app.vna.sweep_points_max
         cfg = _compute_grid(
             self._f_lo,
             self._f_hi,

@@ -1,10 +1,17 @@
 """Tests for the resonance scanner using raw S1P measurement files."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
 import pytest
 
-from NanoVNASaver.vna_resonance.utils import RAW_DATA_DIR
+from NanoVNASaver.vna_resonance import vna_scan_peter
+from NanoVNASaver.vna_resonance.resonance_worker import NanoVnaResonanceScanner
+from NanoVNASaver.vna_resonance.utils import RAW_DATA_DIR, SweepConfig
 from NanoVNASaver.vna_resonance.vna_scan_peter import (
+    DataSource,
     FileDataSource,
     ResonanceScanner,
     ScanState,
@@ -71,3 +78,83 @@ def test_resonance_scanner_runs_without_error(s1p_path):
 
     if must_reach:
         pytest.fail(f"{s1p_path.stem}: did not reach GOOD_SCAN within 20 steps")
+
+
+class _TrackingSource(DataSource):
+    @property
+    def f_min_hz(self) -> float:
+        return 1.5e6
+
+    @property
+    def f_max_hz(self) -> float:
+        return 60e6
+
+    def measure(self, freqs_hz: np.ndarray) -> np.ndarray:
+        return np.exp(1j * np.linspace(-1, 1, len(freqs_hz)))
+
+
+@pytest.mark.parametrize("drift_steps", [-1.01, -1, -0.5, 0, 0.5, 1, 1.01])
+@pytest.mark.parametrize("segmented", [False, True])
+def test_good_scan_smooths_small_drift_and_recentres_large_drift(
+    monkeypatch, drift_steps, segmented
+):
+    center = 7e6
+    offsets = (
+        np.array([-10000, -7000, -4000, -1500, -500,
+                  500, 1500, 4000, 7000, 10000])
+        if segmented else np.linspace(-10000, 10000, 21)
+    )
+    grid = center + offsets
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.0001)
+    source = _TrackingSource()
+    scanner = ResonanceScanner(source)
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._tau_best = 0.0
+    scanner._f_lo, scanner._f_hi = grid[0], grid[-1]
+    scanner._step_ratio = 1.0001
+    scanner._bint_last = 4000.0
+    drift = drift_steps * 1000
+    detected = center + drift
+    monkeypatch.setattr(
+        scanner, "_measure", lambda: (cfg, grid, source.measure(grid))
+    )
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: detected)
+    monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: 5000.0)
+
+    result = scanner.step()
+
+    assert result.state_after == ScanState.GOOD_SCAN
+    assert result.f_res == detected
+    assert result.bint_est == 5000.0
+    expected_shift = drift * 0.05 if abs(drift_steps) <= 1 else drift
+    next_center = (scanner._f_lo + scanner._f_hi) / 2
+    assert next_center - center == pytest.approx(expected_shift, abs=1e-8)
+    if abs(drift_steps) <= 1:
+        grid = grid + expected_shift
+        scanner.step()
+        next_center = (scanner._f_lo + scanner._f_hi) / 2
+        assert next_center - center == pytest.approx(drift * 0.0975, abs=1e-8)
+
+
+def test_hardware_scan_can_increase_points_after_a_small_segment():
+    vna = SimpleNamespace(
+        datapoints=9,
+        sweep_points_max=101,
+        sweep_max_freq_hz=60e6,
+        setSweep=Mock(),
+    )
+    vna.readValues = Mock(side_effect=lambda _: [0j] * vna.datapoints)
+    scanner = NanoVnaResonanceScanner(
+        SimpleNamespace(vna=vna),
+        6.9e6,
+        7.1e6,
+        (7.1 / 6.9) ** (1 / 29),
+    )
+
+    for _ in range(2):
+        cfg, grid, gamma = scanner._measure()
+        assert cfg.segments == 1
+        assert cfg.points_per_segment == 31
+        assert vna.datapoints == 31
+        assert len(grid) == len(gamma) == 31
+    assert vna.setSweep.call_count == 2

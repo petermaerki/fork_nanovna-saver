@@ -9,7 +9,7 @@ States
 ------
 initial_scan  : wide scan over the full frequency range to find a resonance
 zoom_scan     : iteratively narrow the scan window around the detected resonance
-good_scan     : resonance fully characterised; tracks the resonance if it drifts
+good_scan     : resonance fully characterised; tracks small drift gradually
 
 Transitions
 -----------
@@ -17,7 +17,8 @@ initial_scan  → zoom_scan        resonance detected in wide scan
 zoom_scan     → zoom_scan        zoom_in: resonance found, window not yet Bint-based
 zoom_scan     → good_scan        resonance_good: Bint-based window + circle visible
 zoom_scan     → initial_scan     resonance_lost: no resonance detected
-good_scan     → good_scan        tracking_resonance: re-centre on drifting resonance
+good_scan     → good_scan        tracking_resonance: apply 5% of drift up to one
+                               grid step; re-centre fully for larger drift
 good_scan     → initial_scan     resonance_lost: circle no longer visible
 
 Test output
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
 STEP_RATIO_INITIAL: float = 1.0679
 F_MIN_HZ: float = 1.5e6
 F_MAX_HZ: float = 60e6
-TARGET_PTS: int = 30
+TARGET_PTS: int = 15 # 30
 MIN_STEP_RATIO: float = 1.0001
 
 _PHASE_STEP_THRESHOLD: float = 0.05
@@ -367,8 +368,15 @@ class ResonanceScanner:
             self._state = ScanState.INITIAL_SCAN
             self._reset()
         else:
-            # tracking_resonance: re-centre on the current (possibly drifted) f_res
-            self._narrow_around(self._f_res, self._bint_last)
+            scan_center = float((grid[0] + grid[-1]) / 2)
+            right = int(np.searchsorted(grid, scan_center, side="right"))
+            grid_spacing = float(grid[right] - grid[right - 1])
+            drift = f_res - scan_center
+            next_center = (
+                f_res if abs(drift) > grid_spacing
+                else scan_center + 0.05 * drift
+            )
+            self._narrow_around(next_center, self._bint_last)
 
         return ScanResult(
             state_before=state_before,
@@ -551,7 +559,7 @@ def _save_circle_svg(
     theta = np.linspace(0, 2 * np.pi, 300)
     cx = center.real + radius * np.cos(theta)
     cy = center.imag + radius * np.sin(theta)
-    ax_smith.fill(cx, cy, color=COLOR_GREEN, alpha=0.5, zorder=2)
+    ax_smith.plot(cx, cy, color=COLOR_GREEN, linewidth=2.0, zorder=2)
     ax_smith.scatter(gamma_corr.real, gamma_corr.imag,
                      s=100, color=COLOR_RED, linewidths=0, zorder=4)
     dx, dy = radius * np.cos(theta_res), radius * np.sin(theta_res)

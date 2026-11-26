@@ -255,13 +255,13 @@ class NanoVNASaver(QWidget):
         chart_widget.setLayout(right_column)
 
         self.resonance_canvas = ResonanceCanvas()
-        charts_tabs = QtWidgets.QTabWidget()
-        charts_tabs.addTab(chart_widget, "Charts")
-        charts_tabs.addTab(self.resonance_canvas, "Resonance")
+        self.charts_tabs = QtWidgets.QTabWidget()
+        self.charts_tabs.addTab(chart_widget, "Charts")
+        self.charts_tabs.addTab(self.resonance_canvas, "Resonance")
 
         self.splitter = QtWidgets.QSplitter()
         self.splitter.addWidget(self.marker_frame)
-        self.splitter.addWidget(charts_tabs)
+        self.splitter.addWidget(self.charts_tabs)
 
         self.splitter.restoreState(app_config.gui.splitter_sizes)
 
@@ -629,6 +629,7 @@ class NanoVNASaver(QWidget):
                 lambda: self.chk_search_resonance.setChecked(False)
             )
             self._resonance_scan_thread.start()
+            self.charts_tabs.setCurrentWidget(self.resonance_canvas)
             self.lbl_resonance_state.setText("initial_scan …")
             self.lbl_resonance_state.setStyleSheet("color: #f0c000; font-style: italic;")
         else:

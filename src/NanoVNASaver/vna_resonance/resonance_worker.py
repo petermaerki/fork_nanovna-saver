@@ -85,13 +85,14 @@ class NanoVnaResonanceScanner(ResonanceScanner):
         f_max_hz: float,
         step_ratio: float,
         avg: int = 1,
+        pts: int | None = None,
     ) -> None:
         # Must be set before super().__init__() because that calls _reset()
         self._app = app
         self._f_min_user = f_min_hz
         self._f_max_user = f_max_hz
         self._step_ratio_user = step_ratio
-        super().__init__(NanoVnaDataSource(app), avg=avg)
+        super().__init__(NanoVnaDataSource(app), avg=avg, pts=pts)
 
     def _reset(self) -> None:
         super()._reset()
@@ -116,9 +117,8 @@ class NanoVnaResonanceScanner(ResonanceScanner):
 class ResonanceScanThread(QThread):
     """Background thread running the resonance scanner state machine.
 
-    Emits *step_done* after every scan step and stops automatically when
-    *GOOD_SCAN* is reached (one-shot: finds resonance once, then stops).
-    Call *stop()* to abort early.
+    Emits *step_done* after every scan step and keeps tracking until stopped.
+    Averaging and point-target changes are applied before the next scan step.
     """
 
     step_done = Signal(object)   # payload: ScanResult
@@ -131,6 +131,7 @@ class ResonanceScanThread(QThread):
         f_max_hz: float,
         step_ratio: float,
         avg: int = 1,
+        pts: int | None = None,
     ) -> None:
         super().__init__()
         self._app = app
@@ -138,20 +139,34 @@ class ResonanceScanThread(QThread):
         self._f_max_hz = f_max_hz
         self._step_ratio = step_ratio
         self._avg = avg
+        self._pts = pts
         self._stop = False
 
     def stop(self) -> None:
         self._stop = True
 
+    def set_averaging(self, avg: int) -> None:
+        if avg < 1:
+            raise ValueError("avg must be at least 1")
+        self._avg = avg
+
+    def set_points(self, pts: int) -> None:
+        if not 8 <= pts <= 101:
+            raise ValueError("pts must be between 8 and 101")
+        self._pts = pts
+
     def run(self) -> None:
         scanner = NanoVnaResonanceScanner(
             self._app, self._f_min_hz, self._f_max_hz, self._step_ratio,
-            avg=self._avg,
+            avg=self._avg, pts=self._pts,
         )
         step = 0
         while not self._stop:
             step += 1
             try:
+                scanner.set_averaging(self._avg)
+                if self._pts is not None:
+                    scanner.set_points(self._pts)
                 result: ScanResult = scanner.step()
             except Exception as exc:  # pylint: disable=broad-except
                 logger.exception("Resonance scan error: %s", exc)

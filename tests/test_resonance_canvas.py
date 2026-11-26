@@ -1,8 +1,8 @@
 """Regression tests for the live resonance display."""
 
 from importlib import import_module
-from types import SimpleNamespace
-from unittest.mock import Mock
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -347,12 +347,16 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
         inp_resonance_f_max_hz=QLineEdit("60000000"),
         inp_resonance_step_ratio=QLineEdit("1.0679"),
         inp_resonance_avg=QLineEdit("7"),
+        inp_resonance_pts=Mock(value=Mock(return_value=12)),
         chk_search_resonance=checkbox,
         lbl_resonance_state=QLabel(),
         resonance_canvas=canvas,
         charts_tabs=tabs,
         _resonance_scan_thread=None,
         _on_resonance_step=Mock(),
+    )
+    window._read_resonance_avg = MethodType(
+        NanoVNASaver._read_resonance_avg, window
     )
     checkbox.toggled.connect(
         lambda checked: NanoVNASaver._on_search_resonance_toggled(window, checked)
@@ -361,7 +365,7 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
     checkbox.setChecked(True)
     assert tabs.currentWidget() is canvas
     thread_factory.assert_called_once_with(
-        window, 1500000.0, 60000000.0, 1.0679, avg=7
+        window, 1500000.0, 60000000.0, 1.0679, avg=7, pts=12
     )
     thread.start.assert_called_once()
 
@@ -389,6 +393,9 @@ def test_search_resonance_reports_invalid_averaging(canvas, monkeypatch, avg):
         inp_resonance_avg=QLineEdit(avg),
         chk_search_resonance=Mock(),
     )
+    window._read_resonance_avg = MethodType(
+        main_window.NanoVNASaver._read_resonance_avg, window
+    )
 
     main_window.NanoVNASaver._on_search_resonance_toggled(window, True)
 
@@ -398,19 +405,93 @@ def test_search_resonance_reports_invalid_averaging(canvas, monkeypatch, avg):
     thread_factory.assert_not_called()
 
 
-def test_resonance_thread_passes_configured_averaging(canvas, monkeypatch):
+def test_avg_field_updates_running_search_without_restarting(canvas, monkeypatch):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    warning = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    thread = Mock()
+    field = QLineEdit("3")
+    window = SimpleNamespace(
+        inp_resonance_avg=field, _resonance_scan_thread=thread
+    )
+    window._read_resonance_avg = MethodType(
+        main_window.NanoVNASaver._read_resonance_avg, window
+    )
+    field.editingFinished.connect(
+        lambda: main_window.NanoVNASaver._on_resonance_avg_changed(window)
+    )
+    for avg in (3, 1, 20):
+        field.setText(str(avg))
+        field.editingFinished.emit()
+        thread.set_averaging.assert_called_with(avg)
+    for invalid in ("0", "abc"):
+        field.setText(invalid)
+        field.editingFinished.emit()
+    assert thread.set_averaging.call_count == 3
+    assert warning.call_count == 2
+    thread.start.assert_not_called()
+    thread.stop.assert_not_called()
+    thread.wait.assert_not_called()
+
+
+def test_resonance_thread_applies_live_averaging_between_steps(canvas, monkeypatch):
     worker = import_module("NanoVNASaver.vna_resonance.resonance_worker")
-    app = SimpleNamespace()
-    thread = worker.ResonanceScanThread(app, 1.5e6, 60e6, 1.0679, avg=7)
+    thread = worker.ResonanceScanThread(SimpleNamespace(), 1.5e6, 60e6, 1.0679, avg=3)
+    scanner = ResonanceScanner(
+        SimpleNamespace(f_min_hz=1.5e6, f_max_hz=60e6), avg=3
+    )
+    results = []
+    samples = iter((0.1, 0.3, 0.5))
 
     def step():
-        thread.stop()
+        result = _swr_result()
+        gamma = np.full(len(result.grid), next(samples), dtype=complex)
+        result.gamma, result.averaged_sweeps = scanner._average_good_sweeps(
+            result.grid, gamma
+        )
+        if len(results) == 0:
+            thread.set_averaging(1)
+        elif len(results) == 1:
+            thread.set_averaging(3)
+        else:
+            thread.stop()
+        return result
+
+    monkeypatch.setattr(scanner, "step", step)
+    factory = Mock(return_value=scanner)
+    monkeypatch.setattr(worker, "NanoVnaResonanceScanner", factory)
+    thread.step_done.connect(results.append)
+    thread.run()
+
+    assert [result.averaged_sweeps for result in results] == [1, 1, 2]
+    for result, expected in zip(results, (0.1, 0.3, 0.4)):
+        np.testing.assert_allclose(result.gamma, expected)
+    factory.assert_called_once()
+
+
+def test_resonance_thread_passes_live_controls(canvas, monkeypatch):
+    worker = import_module("NanoVNASaver.vna_resonance.resonance_worker")
+    app = SimpleNamespace()
+    thread = worker.ResonanceScanThread(app, 1.5e6, 60e6, 1.0679, avg=7, pts=12)
+    steps = 0
+
+    def step():
+        nonlocal steps
+        steps += 1
+        if steps == 1:
+            thread.set_points(24)
+        else:
+            thread.stop()
         return _swr_result()
 
-    factory = Mock(return_value=Mock(step=Mock(side_effect=step)))
+    scanner = Mock(step=Mock(side_effect=step))
+    factory = Mock(return_value=scanner)
     monkeypatch.setattr(worker, "NanoVnaResonanceScanner", factory)
     thread.run()
-    factory.assert_called_once_with(app, 1.5e6, 60e6, 1.0679, avg=7)
+    factory.assert_called_once_with(app, 1.5e6, 60e6, 1.0679, avg=7, pts=12)
+    scanner.set_points.assert_has_calls([call(12), call(24)])
+    with pytest.raises(ValueError, match="between 8 and 101"):
+        thread.set_points(102)
 
 
 @pytest.mark.parametrize("averaged_sweeps", [1, 2, 200])

@@ -204,6 +204,67 @@ def test_good_scan_averages_recent_complex_sweeps(good_scanner, monkeypatch):
         assert result.averaged_sweeps == min(index + 1, 200)
 
 
+def test_good_scan_updates_averaging_window_without_reset(good_scanner, monkeypatch):
+    scanner, grid, cfg = good_scanner
+    scanner.set_averaging(3)
+    current = np.full(len(grid), 0.1 + 0.1j)
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, current))
+    for value in (0.1, 0.2, 0.3):
+        current = np.full(len(grid), value + 0.1j)
+        result = scanner.step()
+    np.testing.assert_allclose(result.gamma, 0.2 + 0.1j)
+    assert result.averaged_sweeps == 3
+
+    for avg, value, expected, count in (
+        (2, 0.4, 0.35, 2),
+        (1, 0.5, 0.5, 1),
+        (4, 0.6, 0.55, 2),
+    ):
+        scanner.set_averaging(avg)
+        current = np.full(len(grid), value + 0.1j)
+        result = scanner.step()
+        np.testing.assert_allclose(result.gamma, expected + 0.1j)
+        assert result.averaged_sweeps == count
+        assert result.state_after == ScanState.GOOD_SCAN
+
+    with pytest.raises(ValueError, match="at least 1"):
+        scanner.set_averaging(0)
+    current = np.full(len(grid), 0.7 + 0.1j)
+    result = scanner.step()
+    np.testing.assert_allclose(result.gamma, 0.6 + 0.1j)
+    assert result.averaged_sweeps == 3
+
+
+def test_scanner_updates_live_point_density_without_reset():
+    scanner = ResonanceScanner(_TrackingSource(), avg=3, pts=12)
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._narrow_around(7e6, 100e3)
+    _, old_grid, old_gamma = scanner._measure()
+    scanner._average_good_sweeps(old_grid, old_gamma)
+    window = (scanner._f_lo, scanner._f_hi)
+    spacings = []
+    for pts in (8, 24, 101):
+        scanner.set_points(pts)
+        _, grid, _ = scanner._measure()
+        spacings.append(float(np.max(np.diff(grid))))
+        assert (grid[0], grid[-1]) == pytest.approx(window)
+        assert scanner.state == ScanState.ZOOM_SCAN
+        assert np.max(np.diff(grid) / grid[:-1]) <= scanner._step_ratio * (1 + 1e-10)
+    assert spacings[1] < 0.4 * spacings[0]
+    assert spacings[2] < 0.4 * spacings[1]
+    _, count = scanner._average_good_sweeps(old_grid, old_gamma)
+    assert count == 2
+
+
+@pytest.mark.parametrize("pts", [7, 102])
+def test_scanner_rejects_points_outside_limits(pts):
+    with pytest.raises(ValueError, match="between 8 and 101"):
+        ResonanceScanner(_TrackingSource(), pts=pts)
+    scanner = ResonanceScanner(_TrackingSource())
+    with pytest.raises(ValueError, match="between 8 and 101"):
+        scanner.set_points(pts)
+
+
 def test_good_scan_aligns_shifted_grids_without_extrapolation(
     good_scanner, monkeypatch
 ):

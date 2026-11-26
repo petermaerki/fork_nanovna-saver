@@ -397,6 +397,11 @@ class NanoVNASaver(QWidget):
             lambda checked: self.vna.set_fast_mode(checked)
         )
         self.chk_search_resonance = QtWidgets.QCheckBox("search")
+        self.chk_search_resonance.setStyleSheet(
+            "QCheckBox { background-color: #ffff66; color: #000000;"
+            " font-size: 10pt; font-weight: bold; padding: 4px 8px;"
+            " border-radius: 4px; }"
+        )
         self.chk_search_resonance.setChecked(False)
         self.chk_search_resonance.toggled.connect(self._on_search_resonance_toggled)
         resonance_search_layout = QtWidgets.QHBoxLayout()
@@ -447,9 +452,24 @@ class NanoVNASaver(QWidget):
         self.inp_resonance_avg = QtWidgets.QLineEdit("1")
         self.inp_resonance_avg.setFixedWidth(40)
         self.inp_resonance_avg.setToolTip(
-            "Sweeps to average (1 = no averaging). Applied when search starts."
+            "Sweeps to average (1 = no averaging). "
+            "Press Enter or leave the field to apply during search."
+        )
+        self.inp_resonance_avg.editingFinished.connect(
+            self._on_resonance_avg_changed
         )
         resonance_step_layout.addWidget(self.inp_resonance_avg)
+        resonance_step_layout.addWidget(QtWidgets.QLabel("pts:"))
+        self.inp_resonance_pts = QtWidgets.QSpinBox()
+        self.inp_resonance_pts.setRange(8, 101)
+        self.inp_resonance_pts.setValue(12)
+        self.inp_resonance_pts.setFixedWidth(55)
+        self.inp_resonance_pts.setToolTip(
+            "Target point density during zoom and tracking (8-101). "
+            "Applied during search without restarting."
+        )
+        self.inp_resonance_pts.valueChanged.connect(self._on_resonance_pts_changed)
+        resonance_step_layout.addWidget(self.inp_resonance_pts)
         resonance_step_layout.addStretch()
         track_layout.addLayout(resonance_step_layout)
 
@@ -611,6 +631,28 @@ class NanoVNASaver(QWidget):
                 "f_set_Hz must be a finite positive frequency in Hz.",
             )
 
+    def _read_resonance_avg(self) -> int | None:
+        try:
+            avg = int(self.inp_resonance_avg.text())
+            if avg < 1:
+                raise ValueError("avg must be at least 1")
+        except ValueError:
+            QtWidgets.QMessageBox.warning(
+                self, "Invalid averaging",
+                "avg must be a positive integer (1 = no averaging).",
+            )
+            return None
+        return avg
+
+    def _on_resonance_avg_changed(self) -> None:
+        avg = self._read_resonance_avg()
+        if avg is not None and self._resonance_scan_thread is not None:
+            self._resonance_scan_thread.set_averaging(avg)
+
+    def _on_resonance_pts_changed(self) -> None:
+        if self._resonance_scan_thread is not None:
+            self._resonance_scan_thread.set_points(self.inp_resonance_pts.value())
+
     def _on_search_resonance_toggled(self, checked: bool) -> None:
         if checked:
             if self.worker.isRunning():
@@ -631,19 +673,13 @@ class NanoVNASaver(QWidget):
             except ValueError:
                 self.chk_search_resonance.setChecked(False)
                 return
-            try:
-                avg = int(self.inp_resonance_avg.text())
-                if avg < 1:
-                    raise ValueError("avg must be at least 1")
-            except ValueError:
-                QtWidgets.QMessageBox.warning(
-                    self, "Invalid averaging",
-                    "avg must be a positive integer (1 = no averaging).",
-                )
+            avg = self._read_resonance_avg()
+            if avg is None:
                 self.chk_search_resonance.setChecked(False)
                 return
             self._resonance_scan_thread = ResonanceScanThread(
-                self, f_min, f_max, step_ratio, avg=avg
+                self, f_min, f_max, step_ratio, avg=avg,
+                pts=self.inp_resonance_pts.value(),
             )
             self._resonance_scan_thread.step_done.connect(self._on_resonance_step)
             self._resonance_scan_thread.scan_error.connect(

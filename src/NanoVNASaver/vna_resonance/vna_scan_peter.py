@@ -26,6 +26,9 @@ immediately. The avg parameter sets the number of complex S11 sweeps averaged
 for display (default 1: no averaging). Sweeps are interpolated onto the current
 frequencies without extrapolation. Large drift or resonance loss resets this
 averaging history.
+Changing avg keeps the newest raw sweeps that fit in the updated window.
+The pts target (8-101) controls point density during zoom and tracking and
+can be changed without restarting the search.
 
 Test output
 -----------
@@ -263,17 +266,38 @@ class ResonanceScanner:
                 break  # or keep going to track resonance drift
     """
 
-    def __init__(self, source: DataSource, avg: int = 1) -> None:
+    def __init__(
+        self, source: DataSource, avg: int = 1, pts: int | None = None
+    ) -> None:
         if avg < 1:
             raise ValueError("avg must be at least 1")
+        pts = TARGET_PTS if pts is None else pts
+        if not 8 <= pts <= 101:
+            raise ValueError("pts must be between 8 and 101")
         self._source = source
         self._avg = avg
+        self._pts = pts
         self._state = ScanState.INITIAL_SCAN
         self._reset()
 
     @property
     def state(self) -> ScanState:
         return self._state
+
+    def set_averaging(self, avg: int) -> None:
+        if avg < 1:
+            raise ValueError("avg must be at least 1")
+        if avg != self._avg:
+            self._recent_sweeps = deque(self._recent_sweeps, maxlen=avg)
+            self._avg = avg
+
+    def set_points(self, pts: int) -> None:
+        if not 8 <= pts <= 101:
+            raise ValueError("pts must be between 8 and 101")
+        if pts != self._pts:
+            self._pts = pts
+            if self._state != ScanState.INITIAL_SCAN:
+                self._update_point_spacing()
 
     def step(self) -> ScanResult:
         """Execute one scan and advance the state machine."""
@@ -473,8 +497,11 @@ class ResonanceScanner:
         half = min(f_res - f_lo, f_hi - f_res)
         self._f_lo = f_res - half
         self._f_hi = f_res + half
+        self._update_point_spacing()
+
+    def _update_point_spacing(self) -> None:
         self._step_ratio = max(
-            (self._f_hi / self._f_lo) ** (1.0 / (TARGET_PTS - 1)),
+            (self._f_hi / self._f_lo) ** (1.0 / (self._pts - 1)),
             MIN_STEP_RATIO,
         )
 

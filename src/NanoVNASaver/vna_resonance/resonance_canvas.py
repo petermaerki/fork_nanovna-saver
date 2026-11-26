@@ -135,7 +135,7 @@ class ResonanceCanvas(QWidget):
 
         gamma_corr = self._corrected_gamma(result)
         ax.scatter(gamma_corr.real, gamma_corr.imag,
-                   s=50, color=_RED, linewidths=0, zorder=4)
+                   s=200, color=_RED, linewidths=0, zorder=4)
 
         if result.circle_ok and result.tau_s is not None:
             center, radius = _fit_circle(gamma_corr)
@@ -143,7 +143,7 @@ class ResonanceCanvas(QWidget):
             ax.plot(
                 center.real + radius * np.cos(theta),
                 center.imag + radius * np.sin(theta),
-                color=_STATE_COLORS[result.state_after], linewidth=2.0, zorder=2,
+                color=_STATE_COLORS[result.state_after], linewidth=4.0, zorder=2,
             )
             theta_res = float(np.angle(-center))
             dx = radius * math.cos(theta_res)
@@ -168,7 +168,7 @@ class ResonanceCanvas(QWidget):
         gamma_corr = self._corrected_gamma(result)
         mag = np.clip(np.abs(gamma_corr), 0.0, 1.0 - 1e-12)
         swr_meas = np.clip((1.0 + mag) / (1.0 - mag), 1.0, 6.0)
-        ax.scatter(grid / 1e6, swr_meas, s=50, color=_RED, linewidths=0, zorder=5)
+        ax.scatter(grid / 1e6, swr_meas, s=200, color=_RED, linewidths=0, zorder=5)
 
         if result.circle_ok and result.tau_s is not None:
             center, radius = _fit_circle(gamma_corr)
@@ -182,7 +182,7 @@ class ResonanceCanvas(QWidget):
 
             ax.plot(f_dense / 1e6, np.clip(swr_m, 1.0, 10.0),
                     color=_STATE_COLORS[result.state_after],
-                    linewidth=2.0, zorder=3)
+                    linewidth=4.0, zorder=3)
             ax.axvline(f_res / 1e6, color=_BLUE, linewidth=1.2, zorder=4)
 
             # Target x-range: where the model curve stays within SWR 1–6.

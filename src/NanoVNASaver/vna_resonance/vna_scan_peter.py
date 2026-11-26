@@ -607,9 +607,9 @@ def _save_circle_svg(
     theta = np.linspace(0, 2 * np.pi, 300)
     cx = center.real + radius * np.cos(theta)
     cy = center.imag + radius * np.sin(theta)
-    ax_smith.plot(cx, cy, color=COLOR_GREEN, linewidth=2.0, zorder=2)
+    ax_smith.plot(cx, cy, color=COLOR_GREEN, linewidth=4.0, zorder=2)
     ax_smith.scatter(gamma_corr.real, gamma_corr.imag,
-                     s=100, color=COLOR_RED, linewidths=0, zorder=4)
+                     s=400, color=COLOR_RED, linewidths=0, zorder=4)
     dx, dy = radius * np.cos(theta_res), radius * np.sin(theta_res)
     ax_smith.plot(
         [center.real - dx, center.real + dx],
@@ -626,7 +626,7 @@ def _save_circle_svg(
 
     swr_model_clipped = np.clip(swr_model, 1.0, 10.0)
     ax_swr.plot(f_dense / 1e6, swr_model_clipped,
-                color=COLOR_GREEN, linewidth=2.5, zorder=3)
+                color=COLOR_GREEN, linewidth=5.0, zorder=3)
     visible = f_dense[swr_model <= 6.0]
     if len(visible) >= 2:
         margin = (visible[-1] - visible[0]) * 0.05
@@ -637,7 +637,7 @@ def _save_circle_svg(
     mag_corr = np.clip(np.abs(gamma_corr), 0.0, 1.0 - 1e-12)
     swr_meas = (1.0 + mag_corr) / (1.0 - mag_corr)
     ax_swr.scatter(grid / 1e6, swr_meas,
-                   s=120, color=COLOR_RED, linewidths=0, zorder=5)
+                   s=480, color=COLOR_RED, linewidths=0, zorder=5)
 
     ax_swr.axvline(f_res / 1e6, color=COLOR_BLUE, linewidth=1.5, zorder=4)
     legend_text = (f"f  = {f_res/1e6:.4f} MHz\n"

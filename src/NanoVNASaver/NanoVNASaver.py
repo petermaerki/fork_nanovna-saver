@@ -65,6 +65,7 @@ from .Settings.Bands import BandsModel
 from .Settings.Sweep import Sweep
 from .SweepWorker import SweepWorker
 from .Touchstone import Touchstone
+from .vna_resonance.resonance_canvas import ResonanceCanvas
 from .vna_resonance.resonance_worker import ResonanceScanThread
 from .vna_resonance.vna_scan_peter import ScanResult, ScanState
 from .Windows import (
@@ -252,9 +253,15 @@ class NanoVNASaver(QWidget):
         self.marker_frame.setHidden(app_config.gui.markers_hidden)
         chart_widget = QWidget()
         chart_widget.setLayout(right_column)
+
+        self.resonance_canvas = ResonanceCanvas()
+        charts_tabs = QtWidgets.QTabWidget()
+        charts_tabs.addTab(chart_widget, "Charts")
+        charts_tabs.addTab(self.resonance_canvas, "Resonance")
+
         self.splitter = QtWidgets.QSplitter()
         self.splitter.addWidget(self.marker_frame)
-        self.splitter.addWidget(chart_widget)
+        self.splitter.addWidget(charts_tabs)
 
         self.splitter.restoreState(app_config.gui.splitter_sizes)
 
@@ -630,6 +637,7 @@ class NanoVNASaver(QWidget):
                 self._resonance_scan_thread = None
                 thread.stop()
                 thread.wait()  # block until the running measurement finishes
+            self.resonance_canvas.clear()
             self.lbl_resonance_state.setText("—")
             self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
 
@@ -642,6 +650,7 @@ class NanoVNASaver(QWidget):
         ]
         self.saveData(data11, [])
         self.dataUpdated()
+        self.resonance_canvas.update_plot(result)
 
         state = result.state_after.value
         cfg = result.cfg

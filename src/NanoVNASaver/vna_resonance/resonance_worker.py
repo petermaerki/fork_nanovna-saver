@@ -1,0 +1,158 @@
+"""NanoVNA hardware adapter and QThread runner for the resonance scanner."""
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+import numpy as np
+from PySide6.QtCore import QThread, Signal
+
+from .utils import SweepConfig, grid as _compute_grid
+from .vna_scan_peter import (
+    DataSource,
+    ResonanceScanner,
+    ScanResult,
+)
+
+if TYPE_CHECKING:
+    from ..NanoVNASaver import NanoVNASaver
+
+logger = logging.getLogger(__name__)
+
+_RETRIES = 5
+
+
+def _vna_grid(cfg: SweepConfig) -> np.ndarray:
+    return np.concatenate([
+        np.linspace(start, stop, cfg.points_per_segment)
+        for start, stop in zip(cfg.segment_starts, cfg.segment_stops)
+    ])
+
+
+class NanoVnaDataSource(DataSource):
+    """DataSource backed by a live NanoVNA via the serial interface."""
+
+    def __init__(self, app: "NanoVNASaver") -> None:
+        self._app = app
+
+    @property
+    def f_min_hz(self) -> float:
+        return 50_000.0
+
+    @property
+    def f_max_hz(self) -> float:
+        freq = self._app.vna.sweep_max_freq_hz
+        return float(freq) if freq else 300_000_000.0
+
+    def measure(self, freqs_hz: np.ndarray) -> np.ndarray:  # noqa: ARG002
+        raise NotImplementedError("Use measure_segmented")
+
+    def measure_segmented(self, cfg: SweepConfig) -> np.ndarray:
+        """Sweep each segment on the hardware; return concatenated gamma array.
+
+        Sets vna.datapoints = cfg.points_per_segment so the hardware returns
+        exactly the frequencies in the computed grid (start → stop per segment).
+        """
+        vna = self._app.vna
+        if vna.datapoints != cfg.points_per_segment:
+            vna.datapoints = cfg.points_per_segment
+
+        parts: list[np.ndarray] = []
+        for start_hz, stop_hz in zip(cfg.segment_starts, cfg.segment_stops):
+            vna.setSweep(int(start_hz), int(stop_hz))
+            vals: list[complex] = []
+            for attempt in range(_RETRIES):
+                vals = vna.readValues("data 0")
+                if len(vals) == cfg.points_per_segment:
+                    break
+                logger.warning(
+                    "measure_segmented: got %d values, expected %d (attempt %d)",
+                    len(vals), cfg.points_per_segment, attempt + 1,
+                )
+            else:
+                raise OSError("Failed to read valid segment from VNA")
+            parts.append(np.array(vals))
+        return np.concatenate(parts)
+
+
+class NanoVnaResonanceScanner(ResonanceScanner):
+    """ResonanceScanner wired to NanoVNA hardware with user-defined parameters."""
+
+    def __init__(
+        self,
+        app: "NanoVNASaver",
+        f_min_hz: float,
+        f_max_hz: float,
+        step_ratio: float,
+    ) -> None:
+        # Must be set before super().__init__() because that calls _reset()
+        self._app = app
+        self._f_min_user = f_min_hz
+        self._f_max_user = f_max_hz
+        self._step_ratio_user = step_ratio
+        super().__init__(NanoVnaDataSource(app))
+
+    def _reset(self) -> None:
+        super()._reset()
+        self._f_lo = max(self._f_min_user, self._source.f_min_hz)
+        self._f_hi = min(self._f_max_user, self._source.f_max_hz)
+        self._step_ratio = self._step_ratio_user
+
+    def _measure(self) -> tuple[SweepConfig, np.ndarray, np.ndarray]:
+        max_pts = self._app.vna.datapoints
+        cfg = _compute_grid(
+            self._f_lo,
+            self._f_hi,
+            self._step_ratio,
+            max_pts_per_segment=max_pts,
+        )
+        grid = _vna_grid(cfg)
+        gamma = self._source.measure_segmented(cfg)
+        return cfg, grid, gamma
+
+
+class ResonanceScanThread(QThread):
+    """Background thread running the resonance scanner state machine.
+
+    Emits *step_done* after every scan step and stops automatically when
+    *GOOD_SCAN* is reached (one-shot: finds resonance once, then stops).
+    Call *stop()* to abort early.
+    """
+
+    step_done = Signal(object)   # payload: ScanResult
+    scan_error = Signal(str)
+
+    def __init__(
+        self,
+        app: "NanoVNASaver",
+        f_min_hz: float,
+        f_max_hz: float,
+        step_ratio: float,
+    ) -> None:
+        super().__init__()
+        self._app = app
+        self._f_min_hz = f_min_hz
+        self._f_max_hz = f_max_hz
+        self._step_ratio = step_ratio
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        scanner = NanoVnaResonanceScanner(
+            self._app, self._f_min_hz, self._f_max_hz, self._step_ratio
+        )
+        step = 0
+        while not self._stop:
+            step += 1
+            try:
+                result: ScanResult = scanner.step()
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.exception("Resonance scan error: %s", exc)
+                self.scan_error.emit(str(exc))
+                break
+            self.step_done.emit(result)
+            # good_scan: keep looping – scanner re-centres around drifting resonance
+            # resonance_lost (→ initial_scan after step 1): scanner retries automatically
+        logger.info("ResonanceScanThread finished after %d steps", step)

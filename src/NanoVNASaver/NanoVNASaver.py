@@ -65,6 +65,8 @@ from .Settings.Bands import BandsModel
 from .Settings.Sweep import Sweep
 from .SweepWorker import SweepWorker
 from .Touchstone import Touchstone
+from .vna_resonance.resonance_worker import ResonanceScanThread
+from .vna_resonance.vna_scan_peter import ScanResult, ScanState
 from .Windows import (
     AboutWindow,
     AnalysisWindow,
@@ -105,6 +107,8 @@ class NanoVNASaver(QWidget):
         self.worker.signals.updated.connect(self.dataUpdated)
         self.worker.signals.finished.connect(self.sweepFinished)
         self.worker.signals.sweep_error.connect(self.showSweepError)
+
+        self._resonance_scan_thread: ResonanceScanThread | None = None
 
         self.markers: list[Marker] = []
         self.marker_ref = False
@@ -395,6 +399,34 @@ class NanoVNASaver(QWidget):
         self.btn_save_s1p.clicked.connect(self.save_s1p_quick)
         quick_layout.addWidget(self.btn_save_s1p)
 
+        resonance_freq_layout = QtWidgets.QHBoxLayout()
+        resonance_freq_layout.addWidget(QtWidgets.QLabel("f_min_Hz:"))
+        self.inp_resonance_f_min_hz = QtWidgets.QLineEdit("1500000.0")
+        self.inp_resonance_f_min_hz.setFixedWidth(70)
+        resonance_freq_layout.addWidget(self.inp_resonance_f_min_hz)
+        resonance_freq_layout.addWidget(QtWidgets.QLabel("f_max_Hz:"))
+        self.inp_resonance_f_max_hz = QtWidgets.QLineEdit("60000000.0")
+        self.inp_resonance_f_max_hz.setFixedWidth(70)
+        resonance_freq_layout.addWidget(self.inp_resonance_f_max_hz)
+        resonance_freq_layout.addStretch()
+        quick_layout.addLayout(resonance_freq_layout)
+
+        resonance_step_layout = QtWidgets.QHBoxLayout()
+        resonance_step_layout.addWidget(QtWidgets.QLabel("step_ratio:"))
+        self.inp_resonance_step_ratio = QtWidgets.QLineEdit("1.0679")
+        self.inp_resonance_step_ratio.setFixedWidth(55)
+        resonance_step_layout.addWidget(self.inp_resonance_step_ratio)
+        self.chk_search_resonance = QtWidgets.QCheckBox("search resonance")
+        self.chk_search_resonance.setChecked(False)
+        self.chk_search_resonance.toggled.connect(self._on_search_resonance_toggled)
+        resonance_step_layout.addWidget(self.chk_search_resonance)
+        resonance_step_layout.addStretch()
+        quick_layout.addLayout(resonance_step_layout)
+
+        self.lbl_resonance_state = QtWidgets.QLabel("—")
+        self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
+        quick_layout.addWidget(self.lbl_resonance_state)
+
         swr_info_box = QtWidgets.QGroupBox()
         swr_info_layout = QtWidgets.QFormLayout()
         swr_info_layout.setVerticalSpacing(0)
@@ -558,6 +590,96 @@ class NanoVNASaver(QWidget):
         self.auto_connect()
 
         logger.debug("Finished building interface")
+
+    def _on_search_resonance_toggled(self, checked: bool) -> None:
+        if checked:
+            if self.worker.isRunning():
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Sweep active",
+                    "Stop the current sweep before starting resonance search.",
+                )
+                self.chk_search_resonance.setChecked(False)
+                return
+            if not self.vna.connected():
+                self.chk_search_resonance.setChecked(False)
+                return
+            try:
+                f_min = float(self.inp_resonance_f_min_hz.text())
+                f_max = float(self.inp_resonance_f_max_hz.text())
+                step_ratio = float(self.inp_resonance_step_ratio.text())
+            except ValueError:
+                self.chk_search_resonance.setChecked(False)
+                return
+            self._resonance_scan_thread = ResonanceScanThread(
+                self, f_min, f_max, step_ratio
+            )
+            self._resonance_scan_thread.step_done.connect(self._on_resonance_step)
+            self._resonance_scan_thread.scan_error.connect(
+                lambda msg: QtWidgets.QMessageBox.warning(self, "Resonance scan error", msg)
+            )
+            self._resonance_scan_thread.finished.connect(
+                lambda: self.chk_search_resonance.setChecked(False)
+            )
+            self._resonance_scan_thread.start()
+            self.lbl_resonance_state.setText("initial_scan …")
+            self.lbl_resonance_state.setStyleSheet("color: #f0c000; font-style: italic;")
+        else:
+            if self._resonance_scan_thread is not None:
+                thread = self._resonance_scan_thread
+                self._resonance_scan_thread = None
+                thread.stop()
+                thread.wait()  # block until the running measurement finishes
+            self.lbl_resonance_state.setText("—")
+            self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
+
+    def _on_resonance_step(self, result: "ScanResult") -> None:
+        from .RFTools import Datapoint
+
+        data11 = [
+            Datapoint(int(f), g.real, g.imag)
+            for f, g in zip(result.grid, result.gamma)
+        ]
+        self.saveData(data11, [])
+        self.dataUpdated()
+
+        state = result.state_after.value
+        cfg = result.cfg
+
+        # Mirror the scan geometry into the sweep settings panel
+        self.sweep_control.set_start(int(cfg.segment_starts[0]))
+        self.sweep_control.set_end(int(cfg.segment_stops[-1]))
+        self.sweep_control.set_segments(cfg.segments)
+
+        state_text = (
+            f"{state}  –  {cfg.segments} seg × {cfg.points_per_segment} pts"
+        )
+        color = {
+            "initial_scan": "#f0c000",
+            "zoom_scan":    "#44aaff",
+            "good_scan":    "#00cc44",
+        }.get(state, "#888888")
+        self.lbl_resonance_state.setText(state_text)
+        self.lbl_resonance_state.setStyleSheet(
+            f"color: {color}; font-style: italic;"
+        )
+
+        if result.f_res is not None:
+            self.quick_swr_min_label.setText(
+                f"{result.f_res / 1e6:.4f} MHz [{state}]"
+            )
+            self.quick_swr_freq_label.setText(f"{result.f_res / 1e6:.6f}")
+        else:
+            self.quick_swr_min_label.setText(f"[{state}]")
+
+        logger.info(
+            "Resonance step: %s → %s  f_res=%s  segments=%d  pts/seg=%d",
+            result.state_before.value,
+            state,
+            f"{result.f_res / 1e6:.4f} MHz" if result.f_res else "None",
+            cfg.segments,
+            cfg.points_per_segment,
+        )
 
     def sweep_0p5_30_mhz(self):
         self._snap_marker1_to_min_swr = True

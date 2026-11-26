@@ -9,7 +9,7 @@ States
 ------
 initial_scan  : wide scan over the full frequency range to find a resonance
 zoom_scan     : iteratively narrow the scan window around the detected resonance
-good_scan     : resonance fully characterised; tracks small drift gradually
+good_scan     : tracks raw measurements; displays averaged recent sweeps
 
 Transitions
 -----------
@@ -20,6 +20,12 @@ zoom_scan     → initial_scan     resonance_lost: no resonance detected
 good_scan     → good_scan        tracking_resonance: apply 5% of drift up to one
                                grid step; re-centre fully for larger drift
 good_scan     → initial_scan     resonance_lost: circle no longer visible
+
+In good_scan, raw measurements drive tracking so large changes are handled
+immediately. The avg parameter sets the number of complex S11 sweeps averaged
+for display (default 1: no averaging). Sweeps are interpolated onto the current
+frequencies without extrapolation. Large drift or resonance loss resets this
+averaging history.
 
 Test output
 -----------
@@ -36,6 +42,7 @@ import math
 import shutil
 from typing import TYPE_CHECKING
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,7 +61,7 @@ if TYPE_CHECKING:
 STEP_RATIO_INITIAL: float = 1.0679
 F_MIN_HZ: float = 1.5e6
 F_MAX_HZ: float = 60e6
-TARGET_PTS: int = 16 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
+TARGET_PTS: int = 12 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
 MIN_STEP_RATIO: float = 1.0001
 
 _PHASE_STEP_THRESHOLD: float = 0.05
@@ -128,7 +135,10 @@ class ScanState(enum.Enum):
 
 @dataclass
 class ScanResult:
-    """Outcome of one scanner step."""
+    """Display data for one step; good_scan values use averaged complex S11.
+
+    averaged_sweeps is the largest contributor count at a displayed frequency.
+    """
     state_before: ScanState
     state_after:  ScanState
     cfg:          SweepConfig
@@ -138,6 +148,7 @@ class ScanResult:
     tau_s:        float | None   # cable-delay estimate, seconds
     bint_est:     float | None   # internal bandwidth estimate, Hz
     circle_ok:    bool           # True when gamma arc looks like a resonance
+    averaged_sweeps: int = 1
 
 
 # ── signal-processing helpers ────────────────────────────────────────────────
@@ -252,8 +263,11 @@ class ResonanceScanner:
                 break  # or keep going to track resonance drift
     """
 
-    def __init__(self, source: DataSource) -> None:
+    def __init__(self, source: DataSource, avg: int = 1) -> None:
+        if avg < 1:
+            raise ValueError("avg must be at least 1")
         self._source = source
+        self._avg = avg
         self._state = ScanState.INITIAL_SCAN
         self._reset()
 
@@ -348,6 +362,7 @@ class ResonanceScanner:
     def _step_good(self) -> ScanResult:
         cfg, grid, gamma = self._measure()
         state_before = ScanState.GOOD_SCAN
+        averaged_sweeps = 1
 
         f_res = _detect(grid, gamma)
         if f_res is not None:
@@ -367,16 +382,27 @@ class ResonanceScanner:
             # resonance_lost
             self._state = ScanState.INITIAL_SCAN
             self._reset()
+            f_res = None
         else:
             scan_center = float((grid[0] + grid[-1]) / 2)
             right = int(np.searchsorted(grid, scan_center, side="right"))
             grid_spacing = float(grid[right] - grid[right - 1])
             drift = f_res - scan_center
+            if abs(drift) > grid_spacing:
+                self._recent_sweeps.clear()
             next_center = (
                 f_res if abs(drift) > grid_spacing
                 else scan_center + 0.05 * drift
             )
             self._narrow_around(next_center, self._bint_last)
+            gamma, averaged_sweeps = self._average_good_sweeps(grid, gamma)
+            f_res = _detect(grid, gamma)
+            bint_est = (
+                _estimate_bint(grid, gamma, self._tau_best, f_res)
+                if f_res is not None and self._tau_best is not None
+                else None
+            )
+            circle_ok = _circle_feasible(gamma)
 
         return ScanResult(
             state_before=state_before,
@@ -384,10 +410,11 @@ class ResonanceScanner:
             cfg=cfg,
             grid=grid,
             gamma=gamma,
-            f_res=self._f_res,
+            f_res=f_res,
             tau_s=self._tau_best,
             bint_est=bint_est,
             circle_ok=circle_ok,
+            averaged_sweeps=averaged_sweeps,
         )
 
     # ── internals ─────────────────────────────────────────────────────────────
@@ -400,6 +427,27 @@ class ResonanceScanner:
         self._tau_best: float | None = None
         self._bint_last: float | None = None
         self._scan_is_bint_based: bool = False
+        self._recent_sweeps: deque[tuple[np.ndarray, np.ndarray]] = deque(
+            maxlen=self._avg
+        )
+
+    def _average_good_sweeps(
+        self, grid: np.ndarray, gamma: np.ndarray
+    ) -> tuple[np.ndarray, int]:
+        self._recent_sweeps.append((grid.copy(), gamma.copy()))
+        total = np.zeros_like(gamma, dtype=complex)
+        count = np.zeros(len(grid), dtype=int)
+        epsilon = np.finfo(float).eps
+        for old_grid, old_gamma in self._recent_sweeps:
+            # Include endpoints that differ only by floating-point roundoff.
+            tolerance = 8 * epsilon * max(abs(old_grid[0]), abs(old_grid[-1]))
+            overlap = (
+                (grid >= old_grid[0] - tolerance)
+                & (grid <= old_grid[-1] + tolerance)
+            )
+            total[overlap] += np.interp(grid[overlap], old_grid, old_gamma)
+            count[overlap] += 1
+        return total / count, int(np.max(count))
 
     def _measure(self) -> tuple[SweepConfig, np.ndarray, np.ndarray]:
         cfg = compute_grid(self._f_lo, self._f_hi, self._step_ratio)

@@ -84,13 +84,14 @@ class NanoVnaResonanceScanner(ResonanceScanner):
         f_min_hz: float,
         f_max_hz: float,
         step_ratio: float,
+        avg: int = 1,
     ) -> None:
         # Must be set before super().__init__() because that calls _reset()
         self._app = app
         self._f_min_user = f_min_hz
         self._f_max_user = f_max_hz
         self._step_ratio_user = step_ratio
-        super().__init__(NanoVnaDataSource(app))
+        super().__init__(NanoVnaDataSource(app), avg=avg)
 
     def _reset(self) -> None:
         super()._reset()
@@ -129,12 +130,14 @@ class ResonanceScanThread(QThread):
         f_min_hz: float,
         f_max_hz: float,
         step_ratio: float,
+        avg: int = 1,
     ) -> None:
         super().__init__()
         self._app = app
         self._f_min_hz = f_min_hz
         self._f_max_hz = f_max_hz
         self._step_ratio = step_ratio
+        self._avg = avg
         self._stop = False
 
     def stop(self) -> None:
@@ -142,7 +145,8 @@ class ResonanceScanThread(QThread):
 
     def run(self) -> None:
         scanner = NanoVnaResonanceScanner(
-            self._app, self._f_min_hz, self._f_max_hz, self._step_ratio
+            self._app, self._f_min_hz, self._f_max_hz, self._step_ratio,
+            avg=self._avg,
         )
         step = 0
         while not self._stop:

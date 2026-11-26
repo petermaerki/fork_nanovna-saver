@@ -63,6 +63,7 @@ class ResonanceCanvas(QWidget):
 
     Model colors follow the current scanner state: red for initial scan,
     orange for zoom scan, green for good scan. The Smith circle is unfilled.
+    During good_scan, overlapping SWR x-ranges follow each update by 5%.
 
     Call *update_plot(result)* from the main thread after each scanner step.
     """
@@ -81,6 +82,7 @@ class ResonanceCanvas(QWidget):
         self._ax_swr   = self._fig.add_subplot(gs[1, 1])
         self._ax_info = self._fig.add_subplot(gs[0, :])
         self._ax_info.axis("off")
+        self._swr_xlim: tuple[float, float] | None = None
 
         # Both axes square, top-aligned in their allocated cell
         self._ax_smith.set_anchor("N")
@@ -107,6 +109,7 @@ class ResonanceCanvas(QWidget):
         self._canvas.draw_idle()
 
     def clear(self) -> None:
+        self._swr_xlim = None
         self._ax_smith.clear()
         self._ax_swr.clear()
         self._ax_info.clear()
@@ -182,7 +185,7 @@ class ResonanceCanvas(QWidget):
                     linewidth=2.0, zorder=3)
             ax.axvline(f_res / 1e6, color=_BLUE, linewidth=1.2, zorder=4)
 
-            # x-axis: show only where the model curve stays within SWR 1–6
+            # Target x-range: where the model curve stays within SWR 1–6.
             visible = f_dense[swr_m <= 6.0]
             if len(visible) >= 2:
                 margin = (visible[-1] - visible[0]) * 0.05
@@ -194,6 +197,22 @@ class ResonanceCanvas(QWidget):
             ax.axvline(result.f_res / 1e6,
                        color=_STATE_COLORS[result.state_after],
                        linewidth=1.2, linestyle="--", zorder=4)
+
+        target = ax.get_xlim()
+        previous = self._swr_xlim
+        if (
+            previous is not None
+            and result.state_before == ScanState.GOOD_SCAN
+            and result.state_after == ScanState.GOOD_SCAN
+            and target[0] < previous[1]
+            and target[1] > previous[0]
+        ):
+            target = (
+                previous[0] + 0.05 * (target[0] - previous[0]),
+                previous[1] + 0.05 * (target[1] - previous[1]),
+            )
+        ax.set_xlim(target)
+        self._swr_xlim = target
 
     def _draw_info(self, result: "ScanResult") -> None:
         ax = self._ax_info

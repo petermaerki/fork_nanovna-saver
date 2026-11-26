@@ -423,7 +423,14 @@ class NanoVNASaver(QWidget):
         self.inp_resonance_step_ratio = QtWidgets.QLineEdit("1.0679")
         self.inp_resonance_step_ratio.setFixedWidth(55)
         resonance_step_layout.addWidget(self.inp_resonance_step_ratio)
-        self.chk_search_resonance = QtWidgets.QCheckBox("search resonance")
+        resonance_step_layout.addWidget(QtWidgets.QLabel("avg:"))
+        self.inp_resonance_avg = QtWidgets.QLineEdit("1")
+        self.inp_resonance_avg.setFixedWidth(40)
+        self.inp_resonance_avg.setToolTip(
+            "Sweeps to average (1 = no averaging). Applied when search starts."
+        )
+        resonance_step_layout.addWidget(self.inp_resonance_avg)
+        self.chk_search_resonance = QtWidgets.QCheckBox("search")
         self.chk_search_resonance.setChecked(False)
         self.chk_search_resonance.toggled.connect(self._on_search_resonance_toggled)
         resonance_step_layout.addWidget(self.chk_search_resonance)
@@ -618,8 +625,19 @@ class NanoVNASaver(QWidget):
             except ValueError:
                 self.chk_search_resonance.setChecked(False)
                 return
+            try:
+                avg = int(self.inp_resonance_avg.text())
+                if avg < 1:
+                    raise ValueError("avg must be at least 1")
+            except ValueError:
+                QtWidgets.QMessageBox.warning(
+                    self, "Invalid averaging",
+                    "avg must be a positive integer (1 = no averaging).",
+                )
+                self.chk_search_resonance.setChecked(False)
+                return
             self._resonance_scan_thread = ResonanceScanThread(
-                self, f_min, f_max, step_ratio
+                self, f_min, f_max, step_ratio, avg=avg
             )
             self._resonance_scan_thread.step_done.connect(self._on_resonance_step)
             self._resonance_scan_thread.scan_error.connect(
@@ -654,6 +672,9 @@ class NanoVNASaver(QWidget):
         self.resonance_canvas.update_plot(result)
 
         state = result.state_after.value
+        display_state = state
+        if result.averaged_sweeps > 1:
+            display_state += f" avg={result.averaged_sweeps}"
         cfg = result.cfg
 
         # Mirror the scan geometry into the sweep settings panel
@@ -662,8 +683,10 @@ class NanoVNASaver(QWidget):
         self.sweep_control.set_segments(cfg.segments)
 
         state_text = (
-            f"{state}  –  {cfg.segments} seg × {cfg.points_per_segment} pts"
+            f"{state} {cfg.segments}seg {cfg.points_per_segment}pts"
         )
+        if result.averaged_sweeps > 1:
+            state_text += f" avg={result.averaged_sweeps}"
         color = {
             "initial_scan": "#f0c000",
             "zoom_scan":    "#44aaff",
@@ -676,19 +699,20 @@ class NanoVNASaver(QWidget):
 
         if result.f_res is not None:
             self.quick_swr_min_label.setText(
-                f"{result.f_res / 1e6:.4f} MHz [{state}]"
+                f"{result.f_res / 1e6:.4f} MHz [{display_state}]"
             )
             self.quick_swr_freq_label.setText(f"{result.f_res / 1e6:.6f}")
         else:
-            self.quick_swr_min_label.setText(f"[{state}]")
+            self.quick_swr_min_label.setText(f"[{display_state}]")
 
         logger.info(
-            "Resonance step: %s → %s  f_res=%s  segments=%d  pts/seg=%d",
+            "Resonance step: %s → %s  f_res=%s  segments=%d  pts/seg=%d avg=%d",
             result.state_before.value,
             state,
             f"{result.f_res / 1e6:.4f} MHz" if result.f_res else "None",
             cfg.segments,
             cfg.points_per_segment,
+            result.averaged_sweeps,
         )
 
     def sweep_0p5_30_mhz(self):

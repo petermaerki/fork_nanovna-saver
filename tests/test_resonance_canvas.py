@@ -17,9 +17,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from NanoVNASaver.vna_resonance import vna_scan_peter
 from NanoVNASaver.vna_resonance.resonance_canvas import ResonanceCanvas
 from NanoVNASaver.vna_resonance.utils import SweepConfig
-from NanoVNASaver.vna_resonance.vna_scan_peter import ScanResult, ScanState
+from NanoVNASaver.vna_resonance.vna_scan_peter import (
+    ResonanceScanner,
+    ScanResult,
+    ScanState,
+)
 
 
 @pytest.fixture
@@ -137,10 +142,11 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
     from NanoVNASaver.NanoVNASaver import NanoVNASaver
 
     thread = Mock()
+    thread_factory = Mock(return_value=thread)
     monkeypatch.setattr(
         import_module("NanoVNASaver.NanoVNASaver"),
         "ResonanceScanThread",
-        Mock(return_value=thread),
+        thread_factory,
     )
     tabs = QTabWidget()
     charts = QWidget()
@@ -153,6 +159,7 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
         inp_resonance_f_min_hz=QLineEdit("1500000"),
         inp_resonance_f_max_hz=QLineEdit("60000000"),
         inp_resonance_step_ratio=QLineEdit("1.0679"),
+        inp_resonance_avg=QLineEdit("7"),
         chk_search_resonance=checkbox,
         lbl_resonance_state=QLabel(),
         resonance_canvas=canvas,
@@ -166,6 +173,9 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
 
     checkbox.setChecked(True)
     assert tabs.currentWidget() is canvas
+    thread_factory.assert_called_once_with(
+        window, 1500000.0, 60000000.0, 1.0679, avg=7
+    )
     thread.start.assert_called_once()
 
     tabs.setCurrentWidget(charts)
@@ -174,3 +184,259 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
     thread.stop.assert_called_once()
     thread.wait.assert_called_once()
     canvas.setParent(None)
+
+
+@pytest.mark.parametrize("avg", ["0", "abc"])
+def test_search_resonance_reports_invalid_averaging(canvas, monkeypatch, avg):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    warning = Mock()
+    thread_factory = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    monkeypatch.setattr(main_window, "ResonanceScanThread", thread_factory)
+    window = SimpleNamespace(
+        worker=Mock(isRunning=Mock(return_value=False)),
+        vna=Mock(connected=Mock(return_value=True)),
+        inp_resonance_f_min_hz=QLineEdit("1500000"),
+        inp_resonance_f_max_hz=QLineEdit("60000000"),
+        inp_resonance_step_ratio=QLineEdit("1.0679"),
+        inp_resonance_avg=QLineEdit(avg),
+        chk_search_resonance=Mock(),
+    )
+
+    main_window.NanoVNASaver._on_search_resonance_toggled(window, True)
+
+    warning.assert_called_once()
+    assert "positive integer" in warning.call_args.args[2]
+    window.chk_search_resonance.setChecked.assert_called_once_with(False)
+    thread_factory.assert_not_called()
+
+
+def test_resonance_thread_passes_configured_averaging(canvas, monkeypatch):
+    worker = import_module("NanoVNASaver.vna_resonance.resonance_worker")
+    app = SimpleNamespace()
+    thread = worker.ResonanceScanThread(app, 1.5e6, 60e6, 1.0679, avg=7)
+
+    def step():
+        thread.stop()
+        return _swr_result()
+
+    factory = Mock(return_value=Mock(step=Mock(side_effect=step)))
+    monkeypatch.setattr(worker, "NanoVnaResonanceScanner", factory)
+    thread.run()
+    factory.assert_called_once_with(app, 1.5e6, 60e6, 1.0679, avg=7)
+
+
+@pytest.mark.parametrize("averaged_sweeps", [1, 2, 200])
+def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    frequencies = np.linspace(6.99e6, 7.01e6, 21)
+    result = ScanResult(
+        state_before=ScanState.GOOD_SCAN,
+        state_after=ScanState.GOOD_SCAN,
+        cfg=SweepConfig(1, 21, [6.99e6], [7.01e6], 1.0001),
+        grid=frequencies,
+        gamma=np.exp(1j * np.linspace(-1, 1, len(frequencies))),
+        f_res=7e6,
+        tau_s=0.0,
+        bint_est=None,
+        circle_ok=False,
+        averaged_sweeps=averaged_sweeps,
+    )
+    window = SimpleNamespace(
+        saveData=Mock(),
+        dataUpdated=Mock(),
+        resonance_canvas=canvas,
+        sweep_control=Mock(),
+        lbl_resonance_state=QLabel(),
+        quick_swr_min_label=QLabel(),
+        quick_swr_freq_label=QLabel(),
+    )
+
+    NanoVNASaver._on_resonance_step(window, result)
+
+    expected_state = "good_scan 1seg 21pts"
+    if averaged_sweeps > 1:
+        expected_state += f" avg={averaged_sweeps}"
+        assert f"good_scan avg={averaged_sweeps}" in (
+            window.quick_swr_min_label.text()
+        )
+    else:
+        assert "avg" not in window.quick_swr_min_label.text()
+    assert window.lbl_resonance_state.text() == expected_state
+    assert "#00cc44" in window.lbl_resonance_state.styleSheet()
+
+
+def _swr_result(
+    f_res=7e6, bint=50e3,
+    state_before=ScanState.GOOD_SCAN, state_after=ScanState.GOOD_SCAN,
+):
+    frequencies = np.linspace(f_res - 100e3, f_res + 100e3, 31)
+    phase = 2 * np.arctan(2 * (frequencies - f_res) / bint)
+    return ScanResult(
+        state_before=state_before,
+        state_after=state_after,
+        cfg=SweepConfig(
+            1, 31, [frequencies[0]], [frequencies[-1]], 1.001
+        ),
+        grid=frequencies,
+        gamma=0.4 + 0.5 * np.exp(1j * (np.pi + phase)),
+        f_res=f_res,
+        tau_s=0.0,
+        bint_est=bint,
+        circle_ok=True,
+    )
+
+
+def test_swr_xlim_tracks_small_changes_by_five_percent(canvas):
+    first = _swr_result()
+    second = _swr_result(f_res=7.01e6, bint=60e3)
+    canvas.update_plot(first)
+    initial = np.array(canvas._ax_swr.get_xlim())
+    canvas.clear()
+    canvas.update_plot(second)
+    target = np.array(canvas._ax_swr.get_xlim())
+
+    canvas.clear()
+    canvas.update_plot(first)
+    canvas.update_plot(second)
+    np.testing.assert_allclose(
+        canvas._ax_swr.get_xlim(), initial + 0.05 * (target - initial),
+        rtol=0, atol=1e-10,
+    )
+    canvas.update_plot(second)
+    np.testing.assert_allclose(
+        canvas._ax_swr.get_xlim(), initial + 0.0975 * (target - initial),
+        rtol=0, atol=1e-10,
+    )
+    canvas.clear()
+    canvas.update_plot(second)
+    np.testing.assert_allclose(canvas._ax_swr.get_xlim(), target)
+
+
+@pytest.mark.parametrize(
+    ("state_before", "state_after", "frequency"),
+    [
+        (ScanState.ZOOM_SCAN, ScanState.ZOOM_SCAN, 7.01e6),
+        (ScanState.ZOOM_SCAN, ScanState.GOOD_SCAN, 7.01e6),
+        (ScanState.GOOD_SCAN, ScanState.GOOD_SCAN, 8e6),
+    ],
+)
+def test_swr_xlim_updates_immediately_for_zoom_and_large_jumps(
+    canvas, state_before, state_after, frequency
+):
+    result = _swr_result(
+        f_res=frequency, state_before=state_before, state_after=state_after
+    )
+    canvas.update_plot(result)
+    target = canvas._ax_swr.get_xlim()
+    canvas.clear()
+    canvas.update_plot(_swr_result())
+    canvas.update_plot(result)
+    np.testing.assert_allclose(canvas._ax_swr.get_xlim(), target)
+
+
+@pytest.fixture
+def averaging_scanner(monkeypatch):
+    monkeypatch.setattr(vna_scan_peter, "TARGET_PTS", 8)
+    source = SimpleNamespace(f_min_hz=1.5e6, f_max_hz=60e6, measure=Mock())
+    scanner = ResonanceScanner(source, avg=200)
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._tau_best = 0.0
+    scanner._bint_last = 5000.0
+    scanner._narrow_around(7e6, 5000.0)
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7e6)
+    monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: 5000.0)
+    return scanner, source
+
+
+def test_swr_red_points_show_averaged_values_not_raw(
+    canvas, averaging_scanner
+):
+    scanner, source = averaging_scanner
+    rng = np.random.default_rng(42)
+    samples = []
+
+    def measure(grid):
+        phase = 2 * np.arctan(2 * (grid - 7e6) / 5000)
+        noise = rng.normal(0, 0.008, len(grid))
+        noise = noise + 1j * rng.normal(0, 0.008, len(grid))
+        gamma = 0.4 + 0.5 * np.exp(1j * (np.pi + phase)) + noise
+        samples.append(gamma.copy())
+        return gamma
+
+    source.measure.side_effect = measure
+    raw_values, drawn_values = [], []
+    first_grid = None
+    for index in range(250):
+        result = scanner.step()
+        if first_grid is None:
+            first_grid = result.grid.copy()
+        np.testing.assert_allclose(
+            result.grid, first_grid, rtol=0, atol=1e-8
+        )
+        if index < 200:
+            continue
+        canvas.update_plot(result)
+        drawn = np.asarray(canvas._ax_swr.collections[0].get_offsets())
+        expected_gamma = np.mean(samples[-200:], axis=0)
+        mag = np.minimum(np.abs(expected_gamma), 1 - 1e-12)
+        expected_swr = np.clip((1 + mag) / (1 - mag), 1, 6)
+        np.testing.assert_allclose(drawn[:, 0], result.grid / 1e6)
+        np.testing.assert_allclose(
+            drawn[:, 1], expected_swr, rtol=1e-10, atol=1e-12
+        )
+        assert result.averaged_sweeps == 200
+        middle = len(result.grid) // 2
+        raw_mag = abs(samples[-1][middle])
+        raw_values.append((1 + raw_mag) / (1 - raw_mag))
+        drawn_values.append(drawn[middle, 1])
+    canvas._canvas.draw()
+    raw_jitter = np.std(np.diff(raw_values))
+    drawn_jitter = np.std(np.diff(drawn_values))
+    assert drawn_jitter < raw_jitter / 50
+    print(f"SWR jitter: raw={raw_jitter:.6f}, drawn={drawn_jitter:.6f}")
+
+
+def test_swr_red_points_move_with_grid_even_without_measurement_noise(
+    canvas, averaging_scanner, monkeypatch
+):
+    scanner, source = averaging_scanner
+    history = []
+    bandwidth = 5000.0
+
+    def measure(grid):
+        phase = 2 * np.arctan(2 * (grid - 7e6) / 5000)
+        gamma = 0.4 + 0.5 * np.exp(1j * (np.pi + phase))
+        history.append((grid.copy(), gamma.copy()))
+        return gamma
+
+    source.measure.side_effect = measure
+    monkeypatch.setattr(
+        vna_scan_peter, "_estimate_bint", lambda *_: bandwidth
+    )
+    positions = []
+    for index in range(220):
+        bandwidth = 4000.0 if index % 2 else 6000.0
+        result = scanner.step()
+        if index < 200:
+            continue
+        canvas.update_plot(result)
+        drawn = np.asarray(canvas._ax_swr.collections[0].get_offsets())
+        point = len(result.grid) // 2 + 1
+        frequency = result.grid[point]
+        contributions = [
+            np.interp(frequency, grid, gamma)
+            for grid, gamma in history[-200:]
+            if grid[0] <= frequency <= grid[-1]
+        ]
+        mag = abs(np.mean(contributions))
+        expected_swr = np.clip((1 + mag) / (1 - mag), 1, 6)
+        assert drawn[point, 1] == pytest.approx(expected_swr)
+        assert result.averaged_sweeps == 200
+        positions.append(drawn[point].copy())
+    canvas._canvas.draw()
+    positions = np.array(positions)
+    assert np.ptp(positions[:, 0]) > 0.001
+    assert np.ptp(positions[:, 1]) > 0.1
+    print(f"Noiseless moving-grid SWR variation: {np.ptp(positions[:, 1]):.6f}")

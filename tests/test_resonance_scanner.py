@@ -158,3 +158,173 @@ def test_hardware_scan_can_increase_points_after_a_small_segment():
         assert vna.datapoints == 31
         assert len(grid) == len(gamma) == 31
     assert vna.setSweep.call_count == 2
+
+
+@pytest.fixture
+def good_scanner(monkeypatch):
+    grid = np.linspace(6.99e6, 7.01e6, 21)
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.0001)
+    scanner = ResonanceScanner(_TrackingSource(), avg=200)
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._tau_best = 0.0
+    scanner._f_lo, scanner._f_hi = grid[0], grid[-1]
+    scanner._bint_last = 4000.0
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7e6)
+    monkeypatch.setattr(vna_scan_peter, "_circle_feasible", lambda _: True)
+    monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: 4000.0)
+    return scanner, grid, cfg
+
+
+def test_good_scan_averages_recent_complex_sweeps(good_scanner, monkeypatch):
+    scanner, grid, cfg = good_scanner
+    base = np.exp(1j * np.linspace(-1, 1, len(grid)))
+    samples = [base + index * (0.01 + 0.02j) for index in range(201)]
+    current = samples[0]
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, current))
+    monkeypatch.setattr(
+        vna_scan_peter, "_detect",
+        lambda _, gamma: 7e6 + (gamma[0] - base[0]).real * 100,
+    )
+    monkeypatch.setattr(
+        vna_scan_peter, "_estimate_bint",
+        lambda _, gamma, *__: 4000 + (gamma[0] - base[0]).imag * 100,
+    )
+
+    for index, current in enumerate(samples):
+        result = scanner.step()
+        expected = np.mean(samples[max(0, index - 199):index + 1], axis=0)
+        np.testing.assert_allclose(result.gamma, expected)
+        assert result.f_res == pytest.approx(
+            7e6 + (expected[0] - base[0]).real * 100, abs=1e-8, rel=0
+        )
+        assert result.bint_est == pytest.approx(
+            4000 + (expected[0] - base[0]).imag * 100
+        )
+        assert result.state_after == ScanState.GOOD_SCAN
+        assert result.averaged_sweeps == min(index + 1, 200)
+
+
+def test_good_scan_aligns_shifted_grids_without_extrapolation(
+    good_scanner, monkeypatch
+):
+    scanner, grid, cfg = good_scanner
+
+    def signal(frequencies):
+        return 0.2 + 0.3j + (frequencies - 7e6) * (1e-5 + 2e-5j)
+
+    current = signal(grid)
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, current))
+    scanner.step()
+
+    old_end = grid[-1]
+    grid = np.linspace(grid[0] + 100, grid[-1] + 100, 17)
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.0001)
+    noise = 0.04 + 0.02j
+    current = signal(grid) + noise
+    result = scanner.step()
+
+    expected = signal(grid) + noise
+    expected[grid <= old_end] = signal(grid[grid <= old_end]) + noise / 2
+    np.testing.assert_allclose(result.gamma, expected)
+    np.testing.assert_array_equal(result.grid, grid)
+    assert result.averaged_sweeps == 2
+
+
+def test_good_scan_averages_endpoints_despite_roundoff(
+    good_scanner, monkeypatch
+):
+    scanner, grid, cfg = good_scanner
+    current = np.full(len(grid), 0.1 + 0.1j)
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, current))
+    scanner.step()
+    grid = grid + 2e-9
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.0001)
+    current = np.full(len(grid), 0.3 + 0.1j)
+
+    result = scanner.step()
+
+    np.testing.assert_allclose(result.gamma, 0.2 + 0.1j)
+    assert result.averaged_sweeps == 2
+
+
+def test_good_scan_reacts_to_raw_drift_and_resets_averaging(
+    good_scanner, monkeypatch
+):
+    scanner, grid, cfg = good_scanner
+    current = np.full(len(grid), 0.1 + 0.1j)
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, current))
+    monkeypatch.setattr(
+        vna_scan_peter, "_detect",
+        lambda _, gamma: 7e6 + (gamma[0].real - 0.1) * 100000,
+    )
+    for _ in range(200):
+        result = scanner.step()
+    assert result.averaged_sweeps == 200
+
+    current = np.full(len(grid), 0.12 + 0.1j)
+    result = scanner.step()
+    np.testing.assert_allclose(result.gamma, current)
+    assert result.averaged_sweeps == 1
+    assert result.f_res - 7e6 == pytest.approx(2000, abs=1e-8)
+    assert (scanner._f_lo + scanner._f_hi) / 2 - 7e6 == pytest.approx(
+        2000, abs=1e-8
+    )
+
+    grid = grid + 2000
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.0001)
+    current = np.full(len(grid), 0.1201 + 0.1j)
+    result = scanner.step()
+    assert result.averaged_sweeps == 2
+    assert result.f_res - 7e6 == pytest.approx(2005, abs=1e-8)
+    assert (scanner._f_lo + scanner._f_hi) / 2 - 7e6 == pytest.approx(
+        2000.5, abs=1e-8
+    )
+
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: None)
+    assert scanner.step().state_after == ScanState.INITIAL_SCAN
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._tau_best = 0.0
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7002010.0)
+    current = np.full(len(grid), 0.14 + 0.1j)
+    np.testing.assert_allclose(scanner.step().gamma, current)
+
+
+@pytest.mark.parametrize("avg", [None, 3])
+def test_hardware_scan_uses_default_or_configured_averaging(monkeypatch, avg):
+    vna = SimpleNamespace(
+        datapoints=9,
+        sweep_points_max=101,
+        sweep_max_freq_hz=60e6,
+        setSweep=Mock(),
+    )
+    current = 0.1 + 0.1j
+    vna.readValues = Mock(side_effect=lambda _: [current] * vna.datapoints)
+    app = SimpleNamespace(vna=vna)
+    if avg is None:
+        scanner = NanoVnaResonanceScanner(app, 6.9e6, 7.1e6, 1.001)
+        count = 1
+    else:
+        scanner = NanoVnaResonanceScanner(
+            app, 6.9e6, 7.1e6, 1.001, avg=avg
+        )
+        count = avg
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._tau_best = 0.0
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7e6)
+    monkeypatch.setattr(vna_scan_peter, "_circle_feasible", lambda _: True)
+    monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: 5000.0)
+    samples = []
+
+    for index in range(4):
+        current = (index + 1) * 0.1 + 0.1j
+        samples.append(current)
+        result = scanner.step()
+        np.testing.assert_allclose(
+            result.gamma, np.mean(samples[-count:])
+        )
+        assert result.averaged_sweeps == min(index + 1, count)
+
+
+def test_scanner_rejects_nonpositive_averaging():
+    with pytest.raises(ValueError, match="avg must be at least 1"):
+        ResonanceScanner(_TrackingSource(), avg=0)

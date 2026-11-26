@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 STEP_RATIO_INITIAL: float = 1.0679
 F_MIN_HZ: float = 1.5e6
 F_MAX_HZ: float = 60e6
-TARGET_PTS: int = 15 # 30
+TARGET_PTS: int = 16 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
 MIN_STEP_RATIO: float = 1.0001
 
 _PHASE_STEP_THRESHOLD: float = 0.05

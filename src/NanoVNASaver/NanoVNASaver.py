@@ -257,7 +257,7 @@ class NanoVNASaver(QWidget):
         self.resonance_canvas = ResonanceCanvas()
         self.charts_tabs = QtWidgets.QTabWidget()
         self.charts_tabs.addTab(chart_widget, "Charts")
-        self.charts_tabs.addTab(self.resonance_canvas, "Resonance")
+        self.charts_tabs.addTab(self.resonance_canvas, "Magnetic Loop")
 
         self.splitter = QtWidgets.QSplitter()
         self.splitter.addWidget(self.marker_frame)
@@ -360,18 +360,21 @@ class NanoVNASaver(QWidget):
         )
         self.marker_column.addWidget(btn_show_analysis)
 
-        quick_box = QtWidgets.QGroupBox("Peter controls magnetic loop antenna")
-        quick_box.setStyleSheet(
+        track_box = QtWidgets.QGroupBox("Track Resonance")
+        scan_box = QtWidgets.QGroupBox("Full Scan  and Save .s1p")
+        control_style = (
             "QGroupBox { border: 2px solid #f0c000;"
             " border-radius: 4px; margin-top: 6px; }"
             " QGroupBox::title { color: #f0c000; }"
         )
-        quick_layout = QtWidgets.QVBoxLayout()
-        quick_box.setLayout(quick_layout)
+        track_box.setStyleSheet(control_style)
+        scan_box.setStyleSheet(control_style.replace("#f0c000", "#4477cc"))
+        track_layout = QtWidgets.QVBoxLayout(track_box)
+        scan_layout = QtWidgets.QVBoxLayout(scan_box)
 
         overview_segments_layout = QtWidgets.QHBoxLayout()
         overview_segments_layout.addWidget(
-            QtWidgets.QLabel("Overview segments:")
+            QtWidgets.QLabel("Full Segments:")
         )
         self.inp_overview_segments = QtWidgets.QLineEdit("200")
         self.inp_overview_segments.setFixedWidth(50)
@@ -381,30 +384,37 @@ class NanoVNASaver(QWidget):
         self.inp_max_freq_mhz.setFixedWidth(40)
         overview_segments_layout.addWidget(self.inp_max_freq_mhz)
         overview_segments_layout.addStretch()
-        quick_layout.addLayout(overview_segments_layout)
+        scan_layout.addLayout(overview_segments_layout)
 
         btn_sweep_1_30 = QtWidgets.QPushButton("Sweep 0.5 – 30 MHz")
         btn_sweep_1_30.setMinimumHeight(20)
         btn_sweep_1_30.clicked.connect(self.sweep_0p5_30_mhz)
-        quick_layout.addWidget(btn_sweep_1_30)
+        scan_layout.addWidget(btn_sweep_1_30)
 
         self.chk_fast_vna = QtWidgets.QCheckBox("fast_vna")
         self.chk_fast_vna.setChecked(True)
         self.chk_fast_vna.toggled.connect(
             lambda checked: self.vna.set_fast_mode(checked)
         )
-        quick_layout.addWidget(self.chk_fast_vna)
+        self.chk_search_resonance = QtWidgets.QCheckBox("search")
+        self.chk_search_resonance.setChecked(False)
+        self.chk_search_resonance.toggled.connect(self._on_search_resonance_toggled)
+        resonance_search_layout = QtWidgets.QHBoxLayout()
+        resonance_search_layout.addWidget(self.chk_search_resonance)
+        resonance_search_layout.addWidget(self.chk_fast_vna)
+        resonance_search_layout.addStretch()
+        track_layout.addLayout(resonance_search_layout)
 
         antenna_name_layout = QtWidgets.QHBoxLayout()
         antenna_name_layout.addWidget(QtWidgets.QLabel("Name:"))
         self.inp_antenna_name = QtWidgets.QLineEdit("antenna_xy")
         antenna_name_layout.addWidget(self.inp_antenna_name)
-        quick_layout.addLayout(antenna_name_layout)
+        scan_layout.addLayout(antenna_name_layout)
 
         self.btn_save_s1p = QtWidgets.QPushButton("save ...")
         self.btn_save_s1p.setMinimumHeight(20)
         self.btn_save_s1p.clicked.connect(self.save_s1p_quick)
-        quick_layout.addWidget(self.btn_save_s1p)
+        scan_layout.addWidget(self.btn_save_s1p)
 
         resonance_freq_layout = QtWidgets.QHBoxLayout()
         resonance_freq_layout.addWidget(QtWidgets.QLabel("f_min_Hz:"))
@@ -415,8 +425,18 @@ class NanoVNASaver(QWidget):
         self.inp_resonance_f_max_hz = QtWidgets.QLineEdit("60000000.0")
         self.inp_resonance_f_max_hz.setFixedWidth(70)
         resonance_freq_layout.addWidget(self.inp_resonance_f_max_hz)
+        resonance_freq_layout.addWidget(QtWidgets.QLabel("f_set_Hz:"))
+        self.inp_resonance_f_set_hz = QtWidgets.QLineEdit("14100000")
+        self.inp_resonance_f_set_hz.setFixedWidth(85)
+        self.inp_resonance_f_set_hz.setToolTip(
+            "Target frequency for the tuning bar. Applied immediately."
+        )
+        self.inp_resonance_f_set_hz.editingFinished.connect(
+            self._on_resonance_target_changed
+        )
+        resonance_freq_layout.addWidget(self.inp_resonance_f_set_hz)
         resonance_freq_layout.addStretch()
-        quick_layout.addLayout(resonance_freq_layout)
+        track_layout.addLayout(resonance_freq_layout)
 
         resonance_step_layout = QtWidgets.QHBoxLayout()
         resonance_step_layout.addWidget(QtWidgets.QLabel("step_ratio:"))
@@ -430,49 +450,24 @@ class NanoVNASaver(QWidget):
             "Sweeps to average (1 = no averaging). Applied when search starts."
         )
         resonance_step_layout.addWidget(self.inp_resonance_avg)
-        self.chk_search_resonance = QtWidgets.QCheckBox("search")
-        self.chk_search_resonance.setChecked(False)
-        self.chk_search_resonance.toggled.connect(self._on_search_resonance_toggled)
-        resonance_step_layout.addWidget(self.chk_search_resonance)
         resonance_step_layout.addStretch()
-        quick_layout.addLayout(resonance_step_layout)
+        track_layout.addLayout(resonance_step_layout)
 
         self.lbl_resonance_state = QtWidgets.QLabel("—")
         self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
-        quick_layout.addWidget(self.lbl_resonance_state)
+        resonance_state_layout = QtWidgets.QHBoxLayout()
+        resonance_state_layout.addWidget(QtWidgets.QLabel("state:"))
+        resonance_state_layout.addWidget(self.lbl_resonance_state)
+        resonance_state_layout.addStretch()
+        track_layout.addLayout(resonance_state_layout)
 
-        swr_info_box = QtWidgets.QGroupBox()
-        swr_info_layout = QtWidgets.QFormLayout()
-        swr_info_layout.setVerticalSpacing(0)
-        swr_info_box.setLayout(swr_info_layout)
-
-        self.chk_continuous = QtWidgets.QCheckBox(
-            "sweep continuous for manual tuning"
+        self.resonance_canvas.controls_layout.addWidget(
+            track_box, 0, QtCore.Qt.AlignmentFlag.AlignTop
         )
-        self.chk_continuous.setChecked(False)
-
-        def _on_continuous_toggled(checked: bool):
-            if checked:
-                try:
-                    max_f = int(self.inp_max_freq_mhz.text()) * 1_000_000
-                except ValueError:
-                    max_f = 30_000_000
-                self.sweep_control.set_start(500_000)
-                self.sweep_control.set_end(max_f)
-                self.sweep_control.set_segments(5)
-                self.sweep.set_logarithmic(True)
-                self.sweep_start()
-
-        self.chk_continuous.toggled.connect(_on_continuous_toggled)
-        swr_info_layout.addRow(self.chk_continuous)
-
-        self.quick_swr_min_label = QtWidgets.QLabel()
-        swr_info_layout.addRow("SWR min", self.quick_swr_min_label)
-        self.quick_swr_freq_label = QtWidgets.QLabel()
-        swr_info_layout.addRow("SWR min f MHz", self.quick_swr_freq_label)
-        left_column.addWidget(swr_info_box)
-
-        left_column.addWidget(quick_box)
+        self.resonance_canvas.controls_layout.addWidget(
+            scan_box, 0, QtCore.Qt.AlignmentFlag.AlignTop
+        )
+        self.resonance_canvas.controls_layout.addStretch()
 
         zoom_range_layout = QtWidgets.QHBoxLayout()
         zoom_range_layout.addWidget(QtWidgets.QLabel("Zoom range +/- Hz:"))
@@ -605,6 +600,17 @@ class NanoVNASaver(QWidget):
 
         logger.debug("Finished building interface")
 
+    def _on_resonance_target_changed(self) -> None:
+        try:
+            self.resonance_canvas.set_frequency_target(
+                float(self.inp_resonance_f_set_hz.text())
+            )
+        except ValueError:
+            QtWidgets.QMessageBox.warning(
+                self, "Invalid target frequency",
+                "f_set_Hz must be a finite positive frequency in Hz.",
+            )
+
     def _on_search_resonance_toggled(self, checked: bool) -> None:
         if checked:
             if self.worker.isRunning():
@@ -672,9 +678,6 @@ class NanoVNASaver(QWidget):
         self.resonance_canvas.update_plot(result)
 
         state = result.state_after.value
-        display_state = state
-        if result.averaged_sweeps > 1:
-            display_state += f" avg={result.averaged_sweeps}"
         cfg = result.cfg
 
         # Mirror the scan geometry into the sweep settings panel
@@ -696,14 +699,6 @@ class NanoVNASaver(QWidget):
         self.lbl_resonance_state.setStyleSheet(
             f"color: {color}; font-style: italic;"
         )
-
-        if result.f_res is not None:
-            self.quick_swr_min_label.setText(
-                f"{result.f_res / 1e6:.4f} MHz [{display_state}]"
-            )
-            self.quick_swr_freq_label.setText(f"{result.f_res / 1e6:.6f}")
-        else:
-            self.quick_swr_min_label.setText(f"[{display_state}]")
 
         logger.info(
             "Resonance step: %s → %s  f_res=%s  segments=%d  pts/seg=%d avg=%d",
@@ -790,8 +785,6 @@ class NanoVNASaver(QWidget):
             m.resetLabels()
         self.s11_min_rl_label.setText("")
         self.s11_min_swr_label.setText("")
-        self.quick_swr_min_label.setText("")
-        self.quick_swr_freq_label.setText("")
         self.s21_min_gain_label.setText("")
         self.s21_max_gain_label.setText("")
         self.tdr_result_label.setText("")
@@ -877,16 +870,12 @@ class NanoVNASaver(QWidget):
             ts = strftime("%Y%m%d_%H%M", localtime())
             name = self.inp_antenna_name.text().strip() or "antenna"
             self.btn_save_s1p.setText(f"save {ts}_{name}_{freq_mhz}MHz.s1p")
-            self.quick_swr_min_label.setText(format_vswr(min_vswr.vswr))
-            self.quick_swr_freq_label.setText(f"{min_vswr.freq / 1e6:.6f}")
             if self._snap_marker1_to_min_swr and self.markers:
                 self._snap_marker1_to_min_swr = False
                 self.markers[0].setFrequency(str(min_vswr.freq))
         else:
             self.s11_min_swr_label.setText("")
             self.s11_min_rl_label.setText("")
-            self.quick_swr_min_label.setText("")
-            self.quick_swr_freq_label.setText("")
 
         if s21:
             min_gain = min(s21, key=lambda data: data.gain)
@@ -911,9 +900,6 @@ class NanoVNASaver(QWidget):
 
         for marker in self.markers:
             marker.frequencyInput.textEdited.emit(marker.frequencyInput.text())
-
-        if self.chk_continuous.isChecked():
-            self.sweep_start()
 
     def setReference(self, s11=None, s21=None, source=None):
         if not s11:

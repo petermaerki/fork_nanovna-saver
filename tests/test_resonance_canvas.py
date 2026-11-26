@@ -8,12 +8,15 @@ import numpy as np
 import pytest
 from matplotlib.backend_bases import ResizeEvent
 from matplotlib.colors import to_rgba
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QGroupBox,
     QLabel,
     QLineEdit,
     QTabWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -78,9 +81,8 @@ def test_canvas_update_and_clear(canvas, circle_ok, state, color):
         assert not canvas._ax_info.axison
         if circle_ok:
             text = canvas._ax_info.texts[0].get_text()
-            assert "f_res" in text
-            assert "Bint" in text
-            assert "Q" in text
+            assert text == "f 7.000000 MHz   Bint 50.000 kHz   Q 140"
+            assert to_rgba(canvas._ax_info.texts[0].get_color()) == to_rgba("black")
             assert "\n" not in text
             circle = canvas._ax_smith.lines[-2]
             assert to_rgba(circle.get_color()) == to_rgba(color)
@@ -98,9 +100,11 @@ def test_canvas_update_and_clear(canvas, circle_ok, state, color):
             assert bounds.x0 >= canvas._fig.bbox.x0
             assert bounds.x1 <= canvas._fig.bbox.x1
             assert bounds.y1 <= canvas._fig.bbox.y1
-            assert canvas._fig.bbox.y1 - bounds.y1 <= 12
-            for ax in (canvas._ax_smith, canvas._ax_swr):
-                assert 0 < bounds.y0 - ax.get_window_extent(renderer).y1 <= 12
+            assert 0 <= bounds.y0 - canvas._fig.bbox.y0 <= 8
+            for ax in (canvas._ax_tuning, canvas._ax_resistance):
+                for tick in ax.get_xticklabels():
+                    gap = tick.get_window_extent(renderer).y0 - bounds.y1
+                    assert 0 < gap <= 12 * canvas._canvas.devicePixelRatioF()
             info_text = canvas._ax_info.texts[0]
             size = info_text.get_fontsize()
             info_text.set_fontsize(size + 0.5)
@@ -134,8 +138,191 @@ def test_canvas_update_and_clear(canvas, circle_ok, state, color):
         available = canvas._ax_info.get_window_extent(renderer)
         assert 0.95 <= bounds.width / available.width <= 1
         assert bounds.y1 <= canvas._fig.bbox.y1
-        for ax in (canvas._ax_smith, canvas._ax_swr):
-            assert 0 < bounds.y0 - ax.get_window_extent(renderer).y1 <= 12
+        assert 0 <= bounds.y0 - canvas._fig.bbox.y0 <= 8
+        for ax in (canvas._ax_tuning, canvas._ax_resistance):
+            for tick in ax.get_xticklabels():
+                gap = tick.get_window_extent(renderer).y0 - bounds.y1
+                assert 0 < gap <= 12 * canvas._canvas.devicePixelRatioF()
+
+
+@pytest.mark.parametrize("offset", [-10_000, 0, 10_000, 40_000])
+def test_tuning_bar_tracks_resonance_from_target(canvas, offset):
+    canvas.update_plot(_swr_result(f_res=14.1e6 + offset))
+    canvas._canvas.draw()
+
+    bar = canvas._ax_tuning.patches[0]
+    assert bar.get_x() == 14.1e6
+    assert bar.get_width() == pytest.approx(offset, abs=1e-6)
+    assert canvas._ax_tuning.get_xlim() == pytest.approx(
+        (14.1e6 - 25_000, 14.1e6 + 25_000)
+    )
+    smith = canvas._ax_smith.get_position()
+    tuning = canvas._ax_tuning.get_position()
+    assert tuning.x1 == pytest.approx(canvas._gs.right)
+    assert tuning.y1 < smith.y0
+    for width, height in ((640, 480), (1100, 700), (480, 400)):
+        canvas._fig.set_size_inches(
+            width / canvas._fig.dpi, height / canvas._fig.dpi
+        )
+        canvas._canvas.callbacks.process(
+            "resize_event", ResizeEvent("resize_event", canvas._canvas)
+        )
+        canvas._canvas.draw()
+        renderer = canvas._canvas.get_renderer()
+        smith_bounds = canvas._ax_smith.get_window_extent(renderer)
+        title_bounds = canvas._ax_tuning.title.get_window_extent(renderer)
+        assert title_bounds.y1 < smith_bounds.y0
+        swr_label = canvas._ax_swr.xaxis.label.get_window_extent(renderer)
+        assert title_bounds.y1 + 4 <= swr_label.y0
+        for tick in canvas._ax_tuning.get_xticklabels():
+            bounds = tick.get_window_extent(renderer)
+            assert bounds.y0 >= canvas._fig.bbox.y0
+            assert bounds.x0 >= canvas._fig.bbox.x0
+            assert bounds.x1 <= canvas._fig.bbox.x1
+        resistance = canvas._ax_resistance
+        resistance_position = resistance.get_position()
+        tuning_position = canvas._ax_tuning.get_position()
+        assert resistance_position.x1 < tuning_position.x0
+        assert resistance_position.y0 == pytest.approx(tuning_position.y0)
+        assert resistance_position.height == pytest.approx(tuning_position.height)
+        assert resistance_position.x0 == pytest.approx(canvas._gs.left)
+        assert tuning_position.x1 == pytest.approx(canvas._gs.right)
+        assert resistance_position.width == pytest.approx(tuning_position.width)
+        assert (
+            tuning_position.x0 - resistance_position.x1
+        ) * canvas._fig.bbox.width == pytest.approx(
+            16 * canvas._canvas.devicePixelRatioF()
+        )
+        for tick in resistance.get_xticklabels():
+            assert tick.get_window_extent(renderer).y0 >= canvas._fig.bbox.y0
+
+    previous_xlim = canvas._ax_swr.get_xlim()
+    canvas.set_frequency_target(14.1e6 + 5_000)
+    assert canvas._ax_tuning.patches[0].get_width() == pytest.approx(
+        offset - 5_000, abs=1e-6
+    )
+    assert canvas._ax_swr.get_xlim() == previous_xlim
+
+    canvas.clear()
+    assert not canvas._ax_tuning.patches
+    assert not canvas._ax_tuning.axison
+    assert not canvas._ax_resistance.patches
+    assert not canvas._ax_resistance.axison
+    canvas.set_frequency_target(7e6)
+    assert not canvas._ax_tuning.patches
+    canvas.update_plot(_swr_result(state_after=ScanState.ZOOM_SCAN))
+    assert canvas._ax_tuning.patches
+    result = _swr_result()
+    result.circle_ok = False
+    canvas.update_plot(result)
+    assert not canvas._ax_tuning.patches
+    assert not canvas._ax_tuning.axison
+    assert not canvas._ax_resistance.patches
+    assert not canvas._ax_resistance.axison
+
+
+@pytest.mark.parametrize("resistance", [30, 40, 50, 60, 70])
+def test_resistance_bar_uses_corrected_measurement_at_resonance(canvas, resistance):
+    result = _swr_result()
+    phase = 2 * np.arctan(2 * (result.grid - 7e6) / 50e3)
+    gamma_res = (resistance - 50) / (resistance + 50)
+    radius = 0.4 - gamma_res
+    result.tau_s = 30e-9
+    result.gamma = (
+        0.4 + radius * np.exp(1j * (np.pi + phase))
+    ) * np.exp(-1j * 4 * np.pi * result.grid * result.tau_s)
+
+    canvas.update_plot(result)
+    bar = canvas._ax_resistance.patches[0]
+    assert bar.get_x() == 50
+    assert bar.get_width() == pytest.approx(resistance - 50, abs=1e-6)
+    assert to_rgba(bar.get_facecolor()) == to_rgba("#ff9900")
+    assert canvas._ax_resistance.get_xlim() == (40, 60)
+    assert f"{resistance:.1f} Ohm" in canvas._ax_resistance.get_title()
+
+    canvas.set_frequency_target(14.1e6)
+    assert canvas._ax_resistance.patches[0].get_width() == pytest.approx(
+        resistance - 50, abs=1e-6
+    )
+
+
+def test_resistance_bar_interpolates_complex_measurements(canvas, monkeypatch):
+    module = import_module("NanoVNASaver.vna_resonance.resonance_canvas")
+    monkeypatch.setattr(module, "_compute_fres_bint", lambda *_: (7e6, 50e3))
+    result = _swr_result()
+    result.grid = np.array([6.99e6, 7.01e6])
+    result.gamma = np.array([-0.25 + 0j, 1 / 6 + 0j])
+
+    canvas._draw_resistance_bar(result)
+    assert canvas._ax_resistance.patches[0].get_width() == pytest.approx(-4)
+
+    result.gamma[:] = 1
+    canvas._draw_resistance_bar(result)
+    assert not canvas._ax_resistance.patches
+    assert canvas._ax_resistance.texts[0].get_text() == "R_res unavailable"
+
+
+@pytest.mark.parametrize("circle_ok", [False, True])
+def test_controls_immediately_precede_diagrams(canvas, circle_ok):
+    boxes = []
+    for title, rows in (("Track Resonance", 4), ("Full Scan", 5)):
+        box = QGroupBox(title)
+        box_layout = QVBoxLayout(box)
+        for _ in range(rows):
+            box_layout.addWidget(QLineEdit())
+        canvas.controls_layout.addWidget(box, 0, Qt.AlignmentFlag.AlignTop)
+        boxes.append(box)
+    canvas.controls_layout.addStretch()
+    canvas.show()
+    result = _swr_result()
+    result.circle_ok = circle_ok
+    for width, height in ((900, 800), (640, 600)):
+        canvas.resize(width, height)
+        QApplication.processEvents()
+        canvas.update_plot(result)
+        canvas._canvas.draw()
+        control_bottom = max(box.geometry().bottom() for box in boxes)
+        assert 0 < canvas._canvas.y() - control_bottom <= 3
+        renderer = canvas._canvas.get_renderer()
+        diagram_top = canvas._ax_smith.get_window_extent(renderer).y1
+        assert 0 <= canvas._fig.bbox.y1 - diagram_top <= 8
+
+
+def test_swr_fills_remaining_height_while_smith_stays_circular(canvas):
+    for width, height in ((640, 900), (1100, 400)):
+        canvas._fig.set_size_inches(
+            width / canvas._fig.dpi, height / canvas._fig.dpi
+        )
+        canvas.update_plot(_swr_result())
+        canvas._canvas.draw()
+        renderer = canvas._canvas.get_renderer()
+        swr = canvas._ax_swr.get_window_extent(renderer)
+        smith = canvas._ax_smith.get_window_extent(renderer)
+        available_height = height * (canvas._gs.top - canvas._gs.bottom)
+        assert swr.height == pytest.approx(available_height)
+        assert abs(swr.height - swr.width) > 20
+        assert smith.height == pytest.approx(smith.width)
+
+
+def test_target_field_updates_bar_and_reports_invalid_input(canvas, monkeypatch):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    warning = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    field = QLineEdit("7005000")
+    window = SimpleNamespace(
+        inp_resonance_f_set_hz=field, resonance_canvas=canvas
+    )
+    canvas.update_plot(_swr_result())
+    field.editingFinished.connect(
+        lambda: main_window.NanoVNASaver._on_resonance_target_changed(window)
+    )
+    field.editingFinished.emit()
+    assert canvas._ax_tuning.patches[0].get_width() == pytest.approx(-5_000)
+    for invalid in ("abc", "0", "-1", "nan", "inf"):
+        field.setText(invalid)
+        field.editingFinished.emit()
+        assert canvas._ax_tuning.patches[0].get_width() == pytest.approx(-5_000)
+    assert warning.call_count == 5
 
 
 def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
@@ -151,7 +338,7 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
     tabs = QTabWidget()
     charts = QWidget()
     tabs.addTab(charts, "Charts")
-    tabs.addTab(canvas, "Resonance")
+    tabs.addTab(canvas, "Magnetic Loop")
     checkbox = QCheckBox()
     window = SimpleNamespace(
         worker=Mock(isRunning=Mock(return_value=False)),
@@ -249,8 +436,6 @@ def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
         resonance_canvas=canvas,
         sweep_control=Mock(),
         lbl_resonance_state=QLabel(),
-        quick_swr_min_label=QLabel(),
-        quick_swr_freq_label=QLabel(),
     )
 
     NanoVNASaver._on_resonance_step(window, result)
@@ -258,13 +443,27 @@ def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
     expected_state = "good_scan 1seg 21pts"
     if averaged_sweeps > 1:
         expected_state += f" avg={averaged_sweeps}"
-        assert f"good_scan avg={averaged_sweeps}" in (
-            window.quick_swr_min_label.text()
-        )
-    else:
-        assert "avg" not in window.quick_swr_min_label.text()
     assert window.lbl_resonance_state.text() == expected_state
     assert "#00cc44" in window.lbl_resonance_state.styleSheet()
+
+
+def test_sweep_finished_updates_controls_and_markers_without_restarting(canvas):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    frequency = QLineEdit("7000000")
+    edited = Mock()
+    frequency.textEdited.connect(edited)
+    window = SimpleNamespace(
+        _sweep_control=Mock(),
+        markers=[SimpleNamespace(frequencyInput=frequency)],
+        sweep_start=Mock(),
+    )
+
+    NanoVNASaver.sweepFinished(window)
+
+    window._sweep_control.assert_called_once_with(start=False)
+    edited.assert_called_once_with("7000000")
+    window.sweep_start.assert_not_called()
 
 
 def _swr_result(

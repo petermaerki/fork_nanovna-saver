@@ -614,7 +614,7 @@ def _save_circle_svg(
     ax_smith.plot(
         [center.real - dx, center.real + dx],
         [center.imag - dy, center.imag + dy],
-        color=COLOR_BLUE, linewidth=2.0, zorder=3,
+        color=COLOR_BLUE, linewidth=8.0, zorder=3,
     )
 
     ax_swr.set_facecolor(COLOR_BG)
@@ -639,7 +639,7 @@ def _save_circle_svg(
     ax_swr.scatter(grid / 1e6, swr_meas,
                    s=480, color=COLOR_RED, linewidths=0, zorder=5)
 
-    ax_swr.axvline(f_res / 1e6, color=COLOR_BLUE, linewidth=1.5, zorder=4)
+    ax_swr.axvline(f_res / 1e6, color=COLOR_BLUE, linewidth=6.0, zorder=4)
     legend_text = (f"f  = {f_res/1e6:.4f} MHz\n"
                    f"Bint = {bint/1e3:.2f} kHz")
     ax_swr.text(0.5, 0.97, legend_text,

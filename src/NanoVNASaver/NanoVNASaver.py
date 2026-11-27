@@ -410,6 +410,9 @@ class NanoVNASaver(QWidget):
         self.chk_fast_vna.toggled.connect(
             lambda checked: self.vna.set_fast_mode(checked)
         )
+        self.serial_control.connected.connect(
+            self._on_fast_vna_connection_changed
+        )
         self.chk_search_resonance = QtWidgets.QCheckBox("search")
         self.chk_search_resonance.setStyleSheet(
             "QCheckBox { background-color: #ffff66; color: #000000;"
@@ -617,6 +620,10 @@ class NanoVNASaver(QWidget):
         self.auto_connect()
 
         logger.debug("Finished building interface")
+
+    def _on_fast_vna_connection_changed(self, connected: bool) -> None:
+        if connected:
+            self.vna.set_fast_mode(self.chk_fast_vna.isChecked())
 
     def _on_resonance_target_changed(self) -> None:
         try:

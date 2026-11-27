@@ -63,6 +63,22 @@ def test_main_window_omits_manual_swr_zoom_controls(canvas, monkeypatch):
     window.deleteLater()
 
 
+@pytest.mark.parametrize("fast", [False, True])
+def test_fast_vna_setting_is_applied_after_connect(canvas, monkeypatch, fast):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    monkeypatch.setattr(NanoVNASaver, "auto_connect", lambda _: None)
+    window = NanoVNASaver()
+    window.chk_fast_vna.setChecked(fast)
+    window.vna.set_fast_mode = Mock()
+
+    window.serial_control.connected.emit(True)
+    window.vna.set_fast_mode.assert_called_once_with(fast)
+    window.serial_control.connected.emit(False)
+    window.vna.set_fast_mode.assert_called_once()
+    window.deleteLater()
+
+
 @pytest.mark.parametrize("circle_ok", [False, True])
 @pytest.mark.parametrize(
     ("state", "color"),

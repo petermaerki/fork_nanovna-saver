@@ -73,6 +73,7 @@ WRITE_SLEEP = 0.005
 RESET_SLEEP = 0.01
 _WRITE_SLEEP_SAFE = 0.05
 _RESET_SLEEP_SAFE = 0.05
+_MAX_FIFO_SWEEPS = 3
 
 _ADF4350_TXPOWER_DESC_MAP = {
     0: "9dB attenuation",
@@ -172,8 +173,9 @@ class NanoVNA_V2(VNA):
             for i in range(self.datapoints)
         ]
 
-    def _read_pointstoread(self, pointstoread, arr) -> None:
+    def _read_pointstoread(self, pointstoread, arr) -> set[int]:
         freq_index = -1
+        indices = set()
 
         for i in range(pointstoread):
             (
@@ -190,72 +192,76 @@ class NanoVNA_V2(VNA):
             thru = complex(rev1_real, rev1_imag)
             if i == 0:
                 logger.debug("Freq index from: %i", freq_index)
+            if not 0 <= freq_index < len(self._sweepdata):
+                raise ValueError(f"Invalid VNA frequency index: {freq_index}")
             self._sweepdata[freq_index] = (refl / fwd, thru / fwd)
+            indices.add(freq_index)
 
         logger.debug("Freq index to: %i", freq_index)
+        return indices
 
     def readValues(self, value) -> list[complex]:
+        """Return a complete indexed sweep, retrying missing FIFO records."""
         # Actually grab the data only when requesting channel 0.
         # The hardware will return all channels which we will store.
         if value == "data 0":
             s21hack = 1 if "S21 hack" in self.features else 0
             # reset protocol to known state
-            timeout = self.serial.timeout
             with self.serial.lock:
-                self.serial.write(pack("<Q", 0))
-                sleep(self._reset_sleep)
-                # cmd: write register 0x30 to clear FIFO
-                self.serial.write(
-                    pack("<BBB", _CMD_WRITE, _ADDR_VALUES_FIFO, 0)
-                )
-                sleep(self._write_sleep)
-                # clear sweepdata
-                self._sweepdata = [(complex(), complex())] * (
-                    self.datapoints + s21hack
-                )
-                pointstodo = self.datapoints + s21hack
-                # we read at most 255 values at a time and the time required
-                # empirically is just over 3 seconds for 101 points or
-                # 7 seconds for 255 points
-                self.serial.timeout = min(pointstodo, 255) * 0.035 + 0.1
-                while pointstodo > 0:
-                    logger.info("reading values")
-                    pointstoread = min(255, pointstodo)
-                    # cmd: read FIFO, addr 0x30
+                timeout = self.serial.timeout
+                success = False
+                try:
+                    self.serial.write(pack("<Q", 0))
+                    sleep(self._reset_sleep)
                     self.serial.write(
-                        pack(
-                            "<BBB",
-                            _CMD_READFIFO,
-                            _ADDR_VALUES_FIFO,
-                            pointstoread,
-                        )
+                        pack("<BBB", _CMD_WRITE, _ADDR_VALUES_FIFO, 0)
                     )
-                    sleep(self._write_sleep)  # read() blocks; minimal gap for USB dispatch
-                    # each value is 32 bytes
-                    nBytes = pointstoread * 32
-
-                    # serial .read() will try to read nBytes bytes in
-                    # timeout secs
-                    arr = self.serial.read(nBytes)
-                    if nBytes != len(arr):
+                    sleep(self._write_sleep)
+                    total = self.datapoints + s21hack
+                    self._sweepdata = [(complex(), complex())] * total
+                    seen: set[int] = set()
+                    # The FIFO may wrap or skip indices, even when it returns
+                    # the requested number of records.
+                    self.serial.timeout = min(total, 255) * 0.035 + 0.1
+                    for _ in range(_MAX_FIFO_SWEEPS):
+                        pointstodo = total
+                        while len(seen) < total and pointstodo:
+                            logger.info("reading values")
+                            pointstoread = min(255, pointstodo)
+                            self.serial.write(
+                                pack(
+                                    "<BBB", _CMD_READFIFO, _ADDR_VALUES_FIFO,
+                                    pointstoread,
+                                )
+                            )
+                            sleep(self._write_sleep)
+                            nBytes = pointstoread * 32
+                            arr = self.serial.read(nBytes)
+                            if nBytes != len(arr):
+                                logger.warning(
+                                    "expected %d bytes, got %d", nBytes, len(arr)
+                                )
+                                if nBytes > len(arr):
+                                    arr += self.serial.read(nBytes - len(arr))
+                            if nBytes != len(arr):
+                                return []
+                            seen.update(self._read_pointstoread(pointstoread, arr))
+                            pointstodo -= pointstoread
+                        if len(seen) == total:
+                            break
+                    if len(seen) != total:
                         logger.warning(
-                            "expected %d bytes, got %d", nBytes, len(arr)
+                            "VNA sweep missing %d of %d frequency indices",
+                            total - len(seen), total,
                         )
-                        # the way to retry on timeout is keep the data
-                        # already read then try to read the rest of
-                        # the data into the array
-                        if nBytes > len(arr):
-                            arr = arr + self.serial.read(nBytes - len(arr))
-                    if nBytes != len(arr):
                         return []
-
-                    self._read_pointstoread(pointstoread, arr)
-
-                    pointstodo = pointstodo - pointstoread
-            self.serial.timeout = timeout
-
-            if s21hack:
-                self._sweepdata = self._sweepdata[1:]
+                    if s21hack:
+                        self._sweepdata = self._sweepdata[1:]
+                    success = True
+                finally:
+                    self.serial.timeout = timeout
+                    if not success:
+                        self._sweepdata = []
 
         idx = 1 if value == "data 1" else 0
         return [x[idx] for x in self._sweepdata]

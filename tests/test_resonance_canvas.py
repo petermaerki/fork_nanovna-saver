@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QLabel,
     QLineEdit,
+    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -650,6 +651,257 @@ def test_search_debug_reports_save_errors(
     main_window.NanoVNASaver._on_resonance_step(window, _swr_result())
     warning.assert_called_once_with(window, "Search debug save error", "write failed")
     window.dataUpdated.assert_called_once()
+
+
+def test_full_scan_tracks_maximum_and_sets_points_before_start(canvas):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+    from NanoVNASaver.Settings.Sweep import Sweep
+    from NanoVNASaver.Windows.SweepSettings import SweepSettingsWindow
+
+    snapshots = []
+    window = SimpleNamespace(
+        inp_max_freq_mhz=QLineEdit("30"),
+        inp_overview_segments=QLineEdit("200"),
+        btn_full_scan=QPushButton(),
+        calibration=Mock(isCalculated=True, isValid1Port=Mock(return_value=True)),
+        vna=SimpleNamespace(datapoints=5),
+        sweep=Sweep(points=5),
+        sweep_control=Mock(),
+    )
+    settings = SimpleNamespace(app=window, chk_logarithmic_sweep=QCheckBox())
+    settings.update_logarithmic = MethodType(
+        SweepSettingsWindow.update_logarithmic, settings
+    )
+    settings.chk_logarithmic_sweep.toggled.connect(settings.update_logarithmic)
+    window.sweep_settings_window = settings
+    window.sweep_start = Mock(
+        side_effect=lambda: snapshots.append(
+            (
+                window.vna.datapoints, window.sweep.copy(),
+                settings.chk_logarithmic_sweep.isChecked(),
+            )
+        )
+    )
+    window._update_full_scan_button = MethodType(
+        NanoVNASaver._update_full_scan_button, window
+    )
+    window.inp_max_freq_mhz.textChanged.connect(window._update_full_scan_button)
+    window._update_full_scan_button()
+    assert window.btn_full_scan.text() == "Sweep 0.5 – 30 MHz, 101 pts/segment"
+
+    for maximum, segments in ((60, 200), (45, 3)):
+        window.vna.datapoints = 5
+        window.sweep.set_points(5)
+        settings.update_logarithmic(False)
+        window.inp_max_freq_mhz.setText(str(maximum))
+        window.inp_overview_segments.setText(str(segments))
+        assert window.btn_full_scan.text() == (
+            f"Sweep 0.5 – {maximum} MHz, 101 pts/segment"
+        )
+        NanoVNASaver.sweep_0p5_30_mhz(window)
+        window.sweep_control.set_start.assert_called_with(500_000)
+        window.sweep_control.set_end.assert_called_with(maximum * 1_000_000)
+        window.sweep_control.set_segments.assert_called_with(segments)
+        hardware_points, sweep, logarithmic_checked = snapshots[-1]
+        assert hardware_points == sweep.points == 101
+        assert sweep.properties.logarithmic
+        assert logarithmic_checked
+    assert window.sweep_start.call_count == 2
+
+
+def test_logarithmic_setting_syncs_checkbox_and_model(canvas):
+    from NanoVNASaver.Settings.Sweep import Sweep
+    from NanoVNASaver.Windows.SweepSettings import SweepSettingsWindow
+
+    settings = SimpleNamespace(
+        app=SimpleNamespace(sweep=Sweep()), chk_logarithmic_sweep=QCheckBox()
+    )
+    settings.update_logarithmic = MethodType(
+        SweepSettingsWindow.update_logarithmic, settings
+    )
+    settings.chk_logarithmic_sweep.toggled.connect(settings.update_logarithmic)
+    for checked in (True, False, True):
+        settings.chk_logarithmic_sweep.setChecked(checked)
+        assert settings.app.sweep.properties.logarithmic == checked
+    settings.app.sweep.set_logarithmic(False)
+    settings.update_logarithmic(True)
+    assert settings.chk_logarithmic_sweep.isChecked()
+    assert settings.app.sweep.properties.logarithmic
+    settings.update_logarithmic(False)
+    assert not settings.chk_logarithmic_sweep.isChecked()
+    assert not settings.app.sweep.properties.logarithmic
+
+
+@pytest.mark.parametrize("maximum", ["", "abc", "0"])
+def test_full_scan_rejects_invalid_maximum(canvas, monkeypatch, maximum):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    from NanoVNASaver.Settings.Sweep import Sweep
+
+    warning = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    window = SimpleNamespace(
+        inp_max_freq_mhz=QLineEdit(maximum),
+        calibration=Mock(isCalculated=True, isValid1Port=Mock(return_value=True)),
+        vna=SimpleNamespace(datapoints=5),
+        sweep=Sweep(points=5),
+        sweep_control=Mock(),
+        sweep_start=Mock(),
+    )
+    main_window.NanoVNASaver.sweep_0p5_30_mhz(window)
+    warning.assert_called_once_with(
+        window, "Invalid maximum frequency", "Max f MHz must be a positive integer."
+    )
+    window.sweep_start.assert_not_called()
+    assert window.vna.datapoints == window.sweep.points == 5
+
+
+@pytest.mark.parametrize(
+    "calculated,complete", [(False, False), (False, True), (True, False)]
+)
+def test_full_scan_blocks_missing_or_unapplied_calibration(
+    canvas, monkeypatch, calculated, complete
+):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    warning = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    window = SimpleNamespace(
+        calibration=Mock(
+            isCalculated=calculated, isValid1Port=Mock(return_value=complete)
+        ),
+        inp_max_freq_mhz=QLineEdit("60"),
+        btn_full_scan=QPushButton(),
+        sweep_start=Mock(),
+    )
+    main_window.NanoVNASaver._update_full_scan_button(window)
+    assert window.btn_full_scan.text() == "Calibration Missing, no sweep possible."
+    assert not window.btn_full_scan.isEnabled()
+    assert "#e63946" in window.btn_full_scan.styleSheet()
+    main_window.NanoVNASaver.sweep_0p5_30_mhz(window)
+    window.sweep_start.assert_not_called()
+    warning.assert_called_once_with(
+        window, "Calibration Missing", "Calibration Missing, no sweep possible."
+    )
+
+
+def test_full_scan_button_follows_calibration_apply_load_and_reset(
+    canvas, monkeypatch, tmp_path
+):
+    from NanoVNASaver.Calibration import Calibration
+    from NanoVNASaver.RFTools import Datapoint
+    from NanoVNASaver.Windows.CalibrationSettings import CalibrationWindow
+
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    window = SimpleNamespace(
+        calibration=Calibration(),
+        inp_max_freq_mhz=QLineEdit("60"),
+        btn_full_scan=QPushButton(),
+        sweep_control=Mock(btn_stop=Mock(isEnabled=Mock(return_value=False))),
+        worker=SimpleNamespace(rawData11=[]),
+        settings=Mock(),
+        showError=Mock(),
+    )
+    states = []
+
+    def calibration_changed():
+        main_window.NanoVNASaver._update_full_scan_button(window)
+        states.append(window.btn_full_scan.isEnabled())
+
+    ideal = Mock(isChecked=Mock(return_value=True))
+    calibration_window = SimpleNamespace(
+        app=window,
+        radio_group=Mock(checkedButton=Mock(return_value=ideal)),
+        use_ideal_values=ideal,
+        use_coefficients=object(),
+        use_s1p_files=object(),
+        calibration_status_label=QLabel(),
+        calibration_source_label=QLabel(),
+        cal_label={name: QLabel() for name in ("short", "open", "load")},
+        notes_textedit=Mock(),
+        calibration_changed=Mock(emit=Mock(side_effect=calibration_changed)),
+    )
+    calibration_window.calculate = MethodType(
+        CalibrationWindow.calculate, calibration_window
+    )
+    calibration_window.reset = MethodType(
+        CalibrationWindow.reset, calibration_window
+    )
+    for name, gamma in (("short", -1), ("open", 1), ("load", 0.01)):
+        window.calibration.insert(
+            name, [Datapoint(500_000, gamma, 0), Datapoint(60_000_000, gamma, 0)]
+        )
+    calibration_changed()
+    assert states == [False]
+    calibration_window.calculate()
+    assert states[-1]
+    assert window.btn_full_scan.text() == "Sweep 0.5 – 60 MHz, 101 pts/segment"
+    assert not window.btn_full_scan.styleSheet()
+    filename = tmp_path / "valid.cal"
+    window.calibration.save(filename)
+    calibration_module = import_module("NanoVNASaver.Windows.CalibrationSettings")
+    monkeypatch.setattr(
+        calibration_module.QtWidgets.QFileDialog, "getOpenFileName",
+        lambda **_: (str(filename), ""),
+    )
+    CalibrationWindow.loadCalibration(calibration_window)
+    assert states[-2:] == [False, True]
+    calibration_window.reset()
+    assert not states[-1]
+    assert window.btn_full_scan.text() == "Calibration Missing, no sweep possible."
+    window.showError.assert_not_called()
+
+
+@pytest.mark.parametrize("directory_exists", [False, True])
+def test_quick_save_writes_measurement_in_full_scan_directory(
+    canvas, monkeypatch, tmp_path, directory_exists
+):
+    from NanoVNASaver.RFTools import Datapoint
+
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main_window, "strftime", lambda *_: "20261127_1100")
+    information = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "information", information)
+    output_dir = tmp_path / "full_scan_peter"
+    if directory_exists:
+        output_dir.mkdir()
+    samples = [Datapoint(7_000_000, 0.1, 0.0), Datapoint(7_100_000, 0.3, 0.1)]
+    window = SimpleNamespace(
+        data=SimpleNamespace(s11=samples),
+        inp_antenna_name=QLineEdit("antenna_xy"),
+    )
+    main_window.NanoVNASaver.save_s1p_quick(window)
+    filename = "20261127_1100_antenna_xy_7p0MHz.s1p"
+    path = output_dir / filename
+    frequencies, gamma = vna_scan_peter.parse_s1p(path)
+    np.testing.assert_array_equal(frequencies, [sample.freq for sample in samples])
+    np.testing.assert_allclose(
+        gamma, [complex(sample.re, sample.im) for sample in samples]
+    )
+    assert not list(tmp_path.glob("*.s1p"))
+    information.assert_called_once_with(
+        window, "Saved", str(path.relative_to(tmp_path))
+    )
+
+
+def test_quick_save_reports_directory_creation_error(canvas, monkeypatch, tmp_path):
+    from NanoVNASaver.RFTools import Datapoint
+
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "full_scan_peter").write_text("occupied")
+    warning = Mock()
+    information = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "information", information)
+    window = SimpleNamespace(
+        data=SimpleNamespace(s11=[Datapoint(7_000_000, 0.1, 0.0)]),
+        inp_antenna_name=QLineEdit("antenna_xy"),
+    )
+    main_window.NanoVNASaver.save_s1p_quick(window)
+    warning.assert_called_once()
+    assert warning.call_args.args[1] == "Save error"
+    information.assert_not_called()
+    assert not list(tmp_path.glob("*.s1p"))
 
 
 def test_sweep_finished_updates_controls_and_markers_without_restarting(canvas):

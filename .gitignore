@@ -37,6 +37,7 @@ junit*.xml
 coverage.xml
 .pytest_cache/
 /debug_search_output/
+/full_scan_peter/
 
 # Build and docs folder/files
 build/*

@@ -43,6 +43,7 @@ def getFloatValue(text: str) -> float:
 
 
 class CalibrationWindow(QtWidgets.QWidget):
+    calibration_changed = QtCore.Signal()
     next_step = -1
 
     def __init__(self, app: QtWidgets.QWidget):
@@ -545,6 +546,7 @@ class CalibrationWindow(QtWidgets.QWidget):
             )
             self.app.worker.signals.updated.emit()
         self.app.sweep_control.update_text()
+        self.calibration_changed.emit()
 
     def setOffsetDelay(self, value: float):
         logger.debug("New offset delay value: %f ps", value)
@@ -704,6 +706,7 @@ class CalibrationWindow(QtWidgets.QWidget):
             self.reset()
             return
         self.app.sweep_control.update_text()
+        self.calibration_changed.emit()
 
     def loadCalibration(self):
         filename, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -711,6 +714,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         )
         if filename:
             self.app.calibration.load(filename)
+            self.calibration_changed.emit()
         if not self.app.calibration.isValid1Port():
             return
         for i, name in enumerate(

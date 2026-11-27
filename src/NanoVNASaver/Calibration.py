@@ -568,4 +568,5 @@ class Calibration:
         self.source = os.path.basename(filename)
         with open(filename, encoding="utf-8") as calfile:
             self.dataset = CalDataSet().from_str(calfile.read())
+            self.isCalculated = False
             self.notes = self.dataset.notes.splitlines()

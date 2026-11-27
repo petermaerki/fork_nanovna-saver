@@ -87,6 +87,7 @@ from .Windows.ui import get_window_icon
 logger = logging.getLogger(__name__)
 
 WORKING_KILL_TIME_MS = 10 * 1000
+_FULL_SCAN_POINTS = 101
 
 
 class Communicate(QObject):
@@ -280,13 +281,15 @@ class NanoVNASaver(QWidget):
         #  Windows
         ###############################################################
 
+        calibration_window = CalibrationWindow(self)
+        self.sweep_settings_window = SweepSettingsWindow(self)
         self.windows: dict[str, QtWidgets.QDialog] = {
             "about": AboutWindow(self),
             "analysis": AnalysisWindow(self),
-            "calibration": CalibrationWindow(self),
+            "calibration": calibration_window,
             "device_settings": DeviceSettingsWindow(self),
             "file": FilesWindow(self),
-            "sweep_settings": SweepSettingsWindow(self),
+            "sweep_settings": self.sweep_settings_window,
             "setup": DisplaySettingsWindow(self),
             "tdr": TDRWindow(self),
         }
@@ -394,10 +397,13 @@ class NanoVNASaver(QWidget):
         overview_segments_layout.addStretch()
         scan_layout.addLayout(overview_segments_layout)
 
-        btn_sweep_1_30 = QtWidgets.QPushButton("Sweep 0.5 – 30 MHz")
-        btn_sweep_1_30.setMinimumHeight(20)
-        btn_sweep_1_30.clicked.connect(self.sweep_0p5_30_mhz)
-        scan_layout.addWidget(btn_sweep_1_30)
+        self.btn_full_scan = QtWidgets.QPushButton()
+        self.btn_full_scan.setMinimumHeight(20)
+        self.btn_full_scan.clicked.connect(self.sweep_0p5_30_mhz)
+        self.inp_max_freq_mhz.textChanged.connect(self._update_full_scan_button)
+        calibration_window.calibration_changed.connect(self._update_full_scan_button)
+        self._update_full_scan_button()
+        scan_layout.addWidget(self.btn_full_scan)
 
         self.chk_fast_vna = QtWidgets.QCheckBox("fast_vna")
         self.chk_fast_vna.setChecked(True)
@@ -426,6 +432,7 @@ class NanoVNASaver(QWidget):
 
         self.btn_save_s1p = QtWidgets.QPushButton("save ...")
         self.btn_save_s1p.setMinimumHeight(20)
+        self.btn_save_s1p.setToolTip("Save the current S11 sweep in full_scan_peter/.")
         self.btn_save_s1p.clicked.connect(self.save_s1p_quick)
         scan_layout.addWidget(self.btn_save_s1p)
 
@@ -596,6 +603,7 @@ class NanoVNASaver(QWidget):
         btnOpenCalibrationWindow = QtWidgets.QPushButton("Calibration ...")
         btnOpenCalibrationWindow.setMinimumHeight(20)
         self.calibrationWindow = CalibrationWindow(self)
+        self.calibrationWindow.calibration_changed.connect(self._update_full_scan_button)
         btnOpenCalibrationWindow.clicked.connect(
             lambda: self.display_window("calibration")
         )
@@ -794,14 +802,42 @@ class NanoVNASaver(QWidget):
             result.averaged_sweeps,
         )
 
+    def _update_full_scan_button(self) -> None:
+        if not self.calibration.isCalculated or not self.calibration.isValid1Port():
+            self.btn_full_scan.setText("Calibration Missing, no sweep possible.")
+            self.btn_full_scan.setStyleSheet(
+                "QPushButton:disabled { background-color: #e63946; color: white; }"
+            )
+            self.btn_full_scan.setEnabled(False)
+            return
+        self.btn_full_scan.setStyleSheet("")
+        self.btn_full_scan.setEnabled(True)
+        self.btn_full_scan.setText(
+            f"Sweep 0.5 – {self.inp_max_freq_mhz.text()} MHz, "
+            f"{_FULL_SCAN_POINTS} pts/segment"
+        )
+
     def sweep_0p5_30_mhz(self):
-        self._snap_marker1_to_min_swr = True
-        self.sweep.set_logarithmic(True)
-        self.sweep_control.set_start(500_000)
+        if not self.calibration.isCalculated or not self.calibration.isValid1Port():
+            QtWidgets.QMessageBox.warning(
+                self, "Calibration Missing", "Calibration Missing, no sweep possible."
+            )
+            return
         try:
             max_f = int(self.inp_max_freq_mhz.text()) * 1_000_000
+            if max_f <= 500_000:
+                raise ValueError("maximum frequency must exceed 0.5 MHz")
         except ValueError:
-            max_f = 30_000_000
+            QtWidgets.QMessageBox.warning(
+                self, "Invalid maximum frequency",
+                "Max f MHz must be a positive integer.",
+            )
+            return
+        self._snap_marker1_to_min_swr = True
+        self.vna.datapoints = _FULL_SCAN_POINTS
+        self.sweep.set_points(_FULL_SCAN_POINTS)
+        self.sweep_settings_window.update_logarithmic(True)
+        self.sweep_control.set_start(500_000)
         self.sweep_control.set_end(max_f)
         try:
             segments = int(self.inp_overview_segments.text())
@@ -817,19 +853,22 @@ class NanoVNASaver(QWidget):
         freq_mhz = f"{min_vswr.freq / 1e6:.1f}".replace(".", "p")
         ts = strftime("%Y%m%d_%H%M", localtime())
         name = self.inp_antenna_name.text().strip() or "antenna"
-        filename = f"{ts}_{name}_{freq_mhz}MHz.s1p"
+        output_dir = Path("full_scan_peter")
+        filename = str(output_dir / f"{ts}_{name}_{freq_mhz}MHz.s1p")
         t = Touchstone(filename)
         t.sdata[0] = self.data.s11[:]
         try:
+            output_dir.mkdir(parents=True, exist_ok=True)
             t.save(1)
             logger.info("Saved %s", filename)
             QtWidgets.QMessageBox.information(self, "Saved", filename)
         except IOError as e:
             logger.exception("Error saving %s: %s", filename, e)
+            QtWidgets.QMessageBox.warning(self, "Save error", str(e))
 
     def sweep_zoom_swr(self):
         self._snap_marker1_to_min_swr = True
-        self.sweep.set_logarithmic(False)
+        self.sweep_settings_window.update_logarithmic(False)
         try:
             half = int(self.inp_zoom_range.text())
         except ValueError:

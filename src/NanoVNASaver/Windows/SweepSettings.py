@@ -119,17 +119,15 @@ class SweepSettingsWindow(QtWidgets.QWidget):
         label.setWordWrap(True)
         label.setMinimumSize(600, 70)
         layout.addRow(label)
-        checkbox = QtWidgets.QCheckBox("Logarithmic sweep")
-        checkbox.setMinimumHeight(20)
-        checkbox.setCheckState(
+        self.chk_logarithmic_sweep = QtWidgets.QCheckBox("Logarithmic sweep")
+        self.chk_logarithmic_sweep.setMinimumHeight(20)
+        self.chk_logarithmic_sweep.setCheckState(
             Qt.CheckState.Checked
             if self.app.sweep.properties.logarithmic
             else Qt.CheckState.Unchecked
         )
-        checkbox.toggled.connect(
-            lambda: self.update_logarithmic(checkbox.isChecked())
-        )
-        layout.addRow(checkbox)
+        self.chk_logarithmic_sweep.toggled.connect(self.update_logarithmic)
+        layout.addRow(self.chk_logarithmic_sweep)
 
         # Averaging
         label = QtWidgets.QLabel(
@@ -297,6 +295,8 @@ class SweepSettingsWindow(QtWidgets.QWidget):
     def update_logarithmic(self, logarithmic: bool):
         logger.debug("update_logarithmic(%s)", logarithmic)
         self.app.sweep.set_logarithmic(logarithmic)
+        with QtCore.QSignalBlocker(self.chk_logarithmic_sweep):
+            self.chk_logarithmic_sweep.setChecked(logarithmic)
 
     def update_mode(self, mode: "SweepMode"):
         logger.debug("update_mode(%s)", mode)

@@ -15,6 +15,7 @@ _REPO_ROOT = _HERE.parent.parent.parent
 RAW_DATA_DIR = _REPO_ROOT / "raw_test_data"
 # SVG test output – separate from the Python test suite under tests/
 TESTS_DIR = _REPO_ROOT / "vna_resonance_output"
+DEBUG_SEARCH_DIR = _REPO_ROOT / "debug_search_output"
 
 
 @dataclass

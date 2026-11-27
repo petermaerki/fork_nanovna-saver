@@ -10,6 +10,8 @@ from PySide6.QtCore import QThread, Signal
 from .utils import SweepConfig, grid as _compute_grid
 from .vna_scan_peter import (
     DataSource,
+    GOOD_PTS_MAX,
+    GOOD_PTS_MIN,
     ResonanceScanner,
     ScanResult,
 )
@@ -151,8 +153,8 @@ class ResonanceScanThread(QThread):
         self._avg = avg
 
     def set_points(self, pts: int) -> None:
-        if not 8 <= pts <= 101:
-            raise ValueError("pts must be between 8 and 101")
+        if not GOOD_PTS_MIN <= pts <= GOOD_PTS_MAX:
+            raise ValueError(f"pts must be between {GOOD_PTS_MIN} and {GOOD_PTS_MAX}")
         self._pts = pts
 
     def run(self) -> None:

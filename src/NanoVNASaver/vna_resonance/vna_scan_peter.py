@@ -14,8 +14,8 @@ good_scan     : tracks raw measurements; displays averaged recent sweeps
 Transitions
 -----------
 initial_scan  → zoom_scan        resonance detected in wide scan
-zoom_scan     → zoom_scan        zoom_in: resonance found, window not yet Bint-based
-zoom_scan     → good_scan        resonance_good: Bint-based window + circle visible
+zoom_scan     → zoom_scan        zoom_in: resonance found, refine resolution
+zoom_scan     → good_scan        resonance_good: resolved Bint + circle visible
 zoom_scan     → initial_scan     resonance_lost: no resonance detected
 good_scan     → good_scan        tracking_resonance: apply 5% of drift up to one
                                grid step; re-centre fully for larger drift
@@ -27,13 +27,23 @@ for display (default 1: no averaging). Sweeps are interpolated onto the current
 frequencies without extrapolation. Large drift or resonance loss resets this
 averaging history.
 Changing avg keeps the newest raw sweeps that fit in the updated window.
-The pts target (8-101) controls point density during zoom and tracking and
-can be changed without restarting the search.
+Zoom targets a quarter of the measured raster spacing (8-101 points), stopping
+at Bint/5 when the current window is bandwidth-based.
+Its window preserves the previous raster uncertainty and enough samples for
+detection. Good requires five samples per estimated bandwidth.
+The pts target (4-101, default GOOD_PTS) applies only in good_scan.
+Good windows target a 270-degree arc; zoom retains an extra bandwidth margin.
 
 Test output
 -----------
-    tests/<stem>/01_initial_scan_<npts>pts_<N>_segments_<M>_pts.svg
-    tests/<stem>/01_initial_scan_<npts>pts_<N>_segments_<M>_pts_circle.svg
+    vna_resonance_output/<stem>/01_initial_scan_<npts>pts_<N>_segments_<M>_pts.svg
+    vna_resonance_output/<stem>/01_initial_scan_<npts>pts_<N>_segments_<M>_pts_circle.svg
+
+Search debug output
+-------------------
+Set debug_save_search_svg = True to save one test-style SVG and the displayed
+S11 data as S1P for every search sweep, under debug_search_output/<timestamp>/.
+Without a valid circle, the SVG shows phase/SWR; otherwise it shows Smith/SWR.
     tests/<stem>/02_zoom_scan_...
     ...  (stops at first good_scan step, inclusive)
 """
@@ -64,11 +74,18 @@ if TYPE_CHECKING:
 STEP_RATIO_INITIAL: float = 1.0679
 F_MIN_HZ: float = 1.5e6
 F_MAX_HZ: float = 60e6
-TARGET_PTS: int = 12 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
+ZOOM_PTS_MIN: int = 8
+ZOOM_PTS_MAX: int = 101
+_ZOOM_REFINEMENT_FACTOR: int = 4
+_ZOOM_POINTS_PER_BINT: int = 5
+GOOD_PTS_MIN: int = 4
+GOOD_PTS_MAX: int = 101
+GOOD_PTS: int = 12 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
+debug_save_search_svg: bool = False
 MIN_STEP_RATIO: float = 1.0001
 
 _PHASE_STEP_THRESHOLD: float = 0.05
-_CIRCLE_MIN_PTS: int = 6
+_CIRCLE_MIN_PTS: int = 4
 
 _ARC_DEG: float = 270.0
 _ARC_TAN: float = math.tan(math.radians(_ARC_DEG / 2) / 2)   # tan(67.5°) ≈ 2.414
@@ -164,18 +181,35 @@ def _vna_grid(cfg: SweepConfig) -> np.ndarray:
     return np.concatenate(parts)
 
 
+def _grid_spacing_at(grid: np.ndarray, frequency: float) -> float:
+    right = int(np.searchsorted(grid, frequency, side="right"))
+    right = min(max(right, 1), len(grid) - 1)
+    return float(grid[right] - grid[right - 1])
+
+
 def _estimate_tau_linear(grid: np.ndarray, gamma_grid: np.ndarray) -> float:
     phase = np.unwrap(np.angle(gamma_grid))
     slope = np.polyfit(grid, phase, 1)[0]
     return -slope / (4.0 * math.pi)
 
 
+def _detrended_phase(grid: np.ndarray, gamma_grid: np.ndarray) -> np.ndarray:
+    phase = np.unwrap(np.angle(gamma_grid))
+    if len(grid) < 6:
+        # Edge intervals estimate background slope without fitting away resonance.
+        slope = 0.5 * (
+            (phase[1] - phase[0]) / (grid[1] - grid[0])
+            + (phase[-1] - phase[-2]) / (grid[-1] - grid[-2])
+        )
+        return phase - (phase[0] + slope * (grid - grid[0]))
+    coeffs = np.polyfit(grid, phase, 3)
+    return phase - np.polyval(coeffs, grid)
+
+
 def _detect(grid: np.ndarray, gamma_grid: np.ndarray) -> float | None:
     if len(grid) < 4:
         return None
-    phase = np.unwrap(np.angle(gamma_grid))
-    coeffs = np.polyfit(grid, phase, 3)
-    phase_det = phase - np.polyval(coeffs, grid)
+    phase_det = _detrended_phase(grid, gamma_grid)
     ps = np.abs(np.diff(phase_det))
     if ps.max() < _PHASE_STEP_THRESHOLD:
         return None
@@ -271,9 +305,9 @@ class ResonanceScanner:
     ) -> None:
         if avg < 1:
             raise ValueError("avg must be at least 1")
-        pts = TARGET_PTS if pts is None else pts
-        if not 8 <= pts <= 101:
-            raise ValueError("pts must be between 8 and 101")
+        pts = GOOD_PTS if pts is None else pts
+        if not GOOD_PTS_MIN <= pts <= GOOD_PTS_MAX:
+            raise ValueError(f"pts must be between {GOOD_PTS_MIN} and {GOOD_PTS_MAX}")
         self._source = source
         self._avg = avg
         self._pts = pts
@@ -292,11 +326,11 @@ class ResonanceScanner:
             self._avg = avg
 
     def set_points(self, pts: int) -> None:
-        if not 8 <= pts <= 101:
-            raise ValueError("pts must be between 8 and 101")
+        if not GOOD_PTS_MIN <= pts <= GOOD_PTS_MAX:
+            raise ValueError(f"pts must be between {GOOD_PTS_MIN} and {GOOD_PTS_MAX}")
         if pts != self._pts:
             self._pts = pts
-            if self._state != ScanState.INITIAL_SCAN:
+            if self._state == ScanState.GOOD_SCAN:
                 self._update_point_spacing()
 
     def step(self) -> ScanResult:
@@ -319,6 +353,7 @@ class ResonanceScanner:
         state_before = ScanState.INITIAL_SCAN
         if f_res is not None:
             self._f_res = f_res
+            self._zoom_grid_spacing = _grid_spacing_at(grid, f_res)
             self._state = ScanState.ZOOM_SCAN
             self._narrow_around(f_res, bint_est=None)
         # else: stay in INITIAL_SCAN until a resonance appears
@@ -342,6 +377,7 @@ class ResonanceScanner:
         f_res = _detect(grid, gamma)
         if f_res is not None:
             self._f_res = f_res
+            self._zoom_grid_spacing = _grid_spacing_at(grid, f_res)
 
         bint_est = (
             _estimate_bint(grid, gamma, self._tau_best, self._f_res)
@@ -351,9 +387,13 @@ class ResonanceScanner:
 
         circle_ok = _circle_feasible(gamma)
 
-        # resonance_good: the current scan window was already Bint-based
-        # (set during the previous step) and the circle is visible.
-        resonance_good = self._scan_is_bint_based and circle_ok
+        resonance_good = (
+            self._scan_is_bint_based
+            and circle_ok
+            and bint_est is not None
+            and self._zoom_grid_spacing is not None
+            and self._zoom_grid_spacing <= bint_est / _ZOOM_POINTS_PER_BINT
+        )
 
         if f_res is None:
             # resonance_lost
@@ -409,8 +449,7 @@ class ResonanceScanner:
             f_res = None
         else:
             scan_center = float((grid[0] + grid[-1]) / 2)
-            right = int(np.searchsorted(grid, scan_center, side="right"))
-            grid_spacing = float(grid[right] - grid[right - 1])
+            grid_spacing = _grid_spacing_at(grid, scan_center)
             drift = f_res - scan_center
             if abs(drift) > grid_spacing:
                 self._recent_sweeps.clear()
@@ -451,6 +490,7 @@ class ResonanceScanner:
         self._tau_best: float | None = None
         self._bint_last: float | None = None
         self._scan_is_bint_based: bool = False
+        self._zoom_grid_spacing: float | None = None
         self._recent_sweeps: deque[tuple[np.ndarray, np.ndarray]] = deque(
             maxlen=self._avg
         )
@@ -484,7 +524,8 @@ class ResonanceScanner:
         f_raw_hi = self._source.f_max_hz
 
         if bint_est is not None:
-            delta_f = bint_est / 2.0 * _ARC_TAN * _BINT_SAFETY
+            safety = 1.0 if self._state == ScanState.GOOD_SCAN else _BINT_SAFETY
+            delta_f = bint_est / 2.0 * _ARC_TAN * safety
             f_lo = max(f_res - delta_f, f_raw_lo)
             f_hi = min(f_res + delta_f, f_raw_hi)
             self._scan_is_bint_based = True
@@ -495,27 +536,46 @@ class ResonanceScanner:
 
         # Keep symmetric so the resonance stays at the scan centre
         half = min(f_res - f_lo, f_hi - f_res)
+        if self._state == ScanState.ZOOM_SCAN and self._zoom_grid_spacing is not None:
+            # Preserve uncertainty and enough intervals at the next spacing.
+            next_spacing = self._zoom_grid_spacing / _ZOOM_REFINEMENT_FACTOR
+            half = min(
+                max(
+                    half,
+                    self._zoom_grid_spacing,
+                    (ZOOM_PTS_MIN - 1) * next_spacing / 2,
+                ),
+                f_res - f_raw_lo,
+                f_raw_hi - f_res,
+            )
         self._f_lo = f_res - half
         self._f_hi = f_res + half
         self._update_point_spacing()
 
     def _update_point_spacing(self) -> None:
-        self._step_ratio = max(
-            (self._f_hi / self._f_lo) ** (1.0 / (self._pts - 1)),
-            MIN_STEP_RATIO,
-        )
+        if self._state == ScanState.GOOD_SCAN:
+            pts = self._pts
+        else:
+            pts = ZOOM_PTS_MIN
+            if self._zoom_grid_spacing is not None:
+                resolution = self._zoom_grid_spacing / _ZOOM_REFINEMENT_FACTOR
+                if self._scan_is_bint_based and self._bint_last is not None:
+                    resolution = max(
+                        resolution, self._bint_last / _ZOOM_POINTS_PER_BINT
+                    )
+                pts = min(
+                    ZOOM_PTS_MAX,
+                    max(
+                        ZOOM_PTS_MIN,
+                        math.ceil((self._f_hi - self._f_lo) / resolution) + 1,
+                    ),
+                )
+        self._step_ratio = (self._f_hi / self._f_lo) ** (1.0 / (pts - 1))
+        if self._state == ScanState.GOOD_SCAN:
+            self._step_ratio = max(self._step_ratio, MIN_STEP_RATIO)
 
 
 # ── test runner ───────────────────────────────────────────────────────────────
-
-
-def _setup_matplotlib() -> object:
-    import matplotlib as mpl
-
-    mpl.use("Agg")
-    import matplotlib.pyplot as plt
-
-    return plt
 
 
 def _draw_smith_chart(ax: Axes) -> None:
@@ -555,18 +615,17 @@ def _save_phase_swr_svg(
     output_path: Path,
     title: str,
 ) -> None:
-    plt = _setup_matplotlib()
+    from matplotlib.figure import Figure
 
-    phase = np.unwrap(np.angle(gamma_grid))
     mag = np.clip(np.abs(gamma_grid), 0.0, 1.0 - 1e-12)
     swr = (1.0 + mag) / (1.0 - mag)
 
-    coeffs = np.polyfit(grid, phase, 3)
-    phase_det = phase - np.polyval(coeffs, grid)
+    phase_det = _detrended_phase(grid, gamma_grid)
     pair_steps = np.abs(np.diff(phase_det))
     pair_freqs = 0.5 * (grid[:-1] + grid[1:])
 
-    fig, ax1 = plt.subplots(figsize=(12, 5))
+    fig = Figure(figsize=(12, 5))
+    ax1 = fig.subplots()
     ax2 = ax1.twinx()
 
     ax1.bar(pair_freqs, pair_steps, width=np.diff(grid) * 0.8,
@@ -596,7 +655,6 @@ def _save_phase_swr_svg(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(output_path, format="svg")
-    plt.close(fig)
 
 
 def _save_circle_svg(
@@ -606,7 +664,7 @@ def _save_circle_svg(
     title: str,
     tau_s: float,
 ) -> None:
-    plt = _setup_matplotlib()
+    from matplotlib.figure import Figure
 
     gamma_corr = gamma_grid * np.exp(1j * 4.0 * np.pi * grid * tau_s)
     center, radius = _fit_circle(gamma_corr)
@@ -627,7 +685,8 @@ def _save_circle_svg(
         mag_model = np.clip(np.abs(gamma_model), 0.0, 1.0 - 1e-12)
         swr_model = (1.0 + mag_model) / (1.0 - mag_model)
 
-    fig, (ax_smith, ax_swr) = plt.subplots(1, 2, figsize=(16, 8))
+    fig = Figure(figsize=(16, 8))
+    ax_smith, ax_swr = fig.subplots(1, 2)
     fig.patch.set_facecolor(COLOR_BG)
 
     _draw_smith_chart(ax_smith)
@@ -679,7 +738,6 @@ def _save_circle_svg(
     fig.suptitle(title, fontsize=9, color="black")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, format="svg", bbox_inches="tight")
-    plt.close(fig)
 
 
 def _svg_stem(step: int, result: ScanResult) -> str:
@@ -689,6 +747,27 @@ def _svg_stem(step: int, result: ScanResult) -> str:
         f"{step:02d}_{result.state_before.value}"
         f"_{npts}pts_{cfg.segments}_segments_{cfg.points_per_segment}_pts"
     )
+
+
+def save_search_svg(result: ScanResult, step: int, output_dir: Path) -> Path:
+    """Save one search sweep using the same renderers as the SVG tests."""
+    output_path = output_dir / f"{_svg_stem(step, result)}.svg"
+    frequency = (
+        f"{result.f_res / 1e6:.6f} MHz" if result.f_res is not None else "no resonance"
+    )
+    title = (
+        f"search step {step}  {result.state_before.value} -> "
+        f"{result.state_after.value}  {frequency}  avg={result.averaged_sweeps}"
+    )
+    if result.circle_ok and result.tau_s is not None:
+        _save_circle_svg(
+            result.grid, result.gamma, output_path, title, result.tau_s
+        )
+    else:
+        _save_phase_swr_svg(
+            result.grid, result.gamma, result.f_res, output_path, title
+        )
+    return output_path
 
 
 def test_file(s1p_path: Path, output_dir: Path) -> None:

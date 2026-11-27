@@ -235,20 +235,195 @@ def test_good_scan_updates_averaging_window_without_reset(good_scanner, monkeypa
     assert result.averaged_sweeps == 3
 
 
+def test_zoom_quarters_spacing_without_bandwidth_estimate(monkeypatch):
+    monkeypatch.setattr(vna_scan_peter, "_estimate_tau_linear", lambda *_: 0.0)
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7e6)
+    monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: None)
+    scanner = ResonanceScanner(_TrackingSource())
+    scanner.step()
+    for _ in range(3):
+        previous_spacing = scanner._zoom_grid_spacing
+        assert previous_spacing is not None
+        result = scanner.step()
+        spacing = float(np.max(np.diff(result.grid)))
+        assert previous_spacing / 6 <= spacing <= previous_spacing / 4
+        assert 8 <= len(result.grid) <= 16
+        assert result.state_after == ScanState.ZOOM_SCAN
+        assert scanner._f_lo < 7e6 < scanner._f_hi
+
+
+def test_zoom_adapts_independently_then_switches_to_ui_good_points(monkeypatch):
+    monkeypatch.setattr(vna_scan_peter, "_estimate_tau_linear", lambda *_: 0.0)
+    monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7e6)
+    monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: 100e3)
+    monkeypatch.setattr(vna_scan_peter, "_circle_feasible", lambda *_: True)
+    scanner = ResonanceScanner(_TrackingSource(), pts=8)
+    initial = scanner.step()
+    assert initial.state_after == ScanState.ZOOM_SCAN
+    _, zoom_grid, _ = scanner._measure()
+
+    scanner.set_points(32)
+    _, unchanged_grid, _ = scanner._measure()
+    np.testing.assert_array_equal(unchanged_grid, zoom_grid)
+    zoom = scanner.step()
+    assert zoom.state_after == ScanState.ZOOM_SCAN
+    _, refined_grid, _ = scanner._measure()
+    assert np.max(np.diff(refined_grid)) <= max(
+        np.max(np.diff(zoom.grid)) / 4, 100e3 / 5
+    )
+
+    for _ in range(10):
+        transition = scanner.step()
+        assert transition.state_after != ScanState.INITIAL_SCAN
+        if transition.state_after == ScanState.GOOD_SCAN:
+            break
+    assert transition.state_before == ScanState.ZOOM_SCAN
+    assert transition.state_after == ScanState.GOOD_SCAN
+    assert scanner._step_ratio == pytest.approx(
+        (scanner._f_hi / scanner._f_lo) ** (1 / 31)
+    )
+    _, good_grid, _ = scanner._measure()
+    assert np.max(np.diff(good_grid)) < np.max(np.diff(transition.grid))
+
+
+@pytest.mark.parametrize("was_bint_based", [False, True])
+def test_adaptive_zoom_keeps_undersampled_resonance_and_recovers(
+    monkeypatch, was_bint_based
+):
+    grid = np.linspace(6_281_281, 7_134_279, 22)
+    actual_resonance = grid[11]
+    bandwidth = 4332.94
+    tau = 52.511e-9
+    source = _TrackingSource()
+
+    def measure(frequencies):
+        phase = 2 * np.arctan(2 * (frequencies - actual_resonance) / bandwidth)
+        gamma = 0.4 + 0.5 * np.exp(1j * (np.pi + phase))
+        return gamma * np.exp(-1j * 4 * np.pi * frequencies * tau)
+
+    monkeypatch.setattr(source, "measure", measure)
+    scanner = ResonanceScanner(source)
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._f_lo, scanner._f_hi = grid[0], grid[-1]
+    scanner._tau_best = tau
+    scanner._scan_is_bint_based = was_bint_based
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.01)
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, measure(grid)))
+    first = scanner.step()
+    assert first.f_res == pytest.approx((grid[11] + grid[12]) / 2)
+    assert first.bint_est == pytest.approx(bandwidth)
+    assert first.state_after == ScanState.ZOOM_SCAN
+    assert scanner._f_lo <= actual_resonance <= scanner._f_hi
+
+    monkeypatch.delattr(scanner, "_measure")
+    _, refined_grid, _ = scanner._measure()
+    assert 8 <= len(refined_grid) <= 16
+    previous_spacing = float(np.max(np.diff(grid)))
+    assert np.max(np.diff(refined_grid)) <= previous_spacing / 4
+    total_points = 0
+    total_segments = 0
+    for _ in range(3):
+        result = scanner.step()
+        spacing = float(np.max(np.diff(result.grid)))
+        assert spacing <= max(previous_spacing / 4, bandwidth / 5) + 1e-8
+        total_points += len(result.grid)
+        total_segments += result.cfg.segments
+        previous_spacing = spacing
+        assert result.state_after != ScanState.INITIAL_SCAN
+        if result.state_after == ScanState.GOOD_SCAN:
+            break
+    assert scanner.state == ScanState.GOOD_SCAN
+    assert total_points <= 55
+    assert total_segments <= 3
+
+
+@pytest.mark.parametrize("current_bandwidth", [None, 1000])
+def test_zoom_caps_resolution_only_with_current_bandwidth(current_bandwidth):
+    scanner = ResonanceScanner(_TrackingSource())
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._zoom_grid_spacing = 600
+    scanner._step_ratio = 1 + 600 / 50e6
+    scanner._bint_last = 1000
+    scanner._narrow_around(50e6, current_bandwidth)
+    _, grid, _ = scanner._measure()
+    spacing = float(np.max(np.diff(grid)))
+    if current_bandwidth is None:
+        assert spacing <= 600 / 4
+    else:
+        assert 1000 / 6 <= spacing <= 1000 / 5
+    assert len(grid) <= 30
+
+
+@pytest.mark.parametrize("near_low_limit", [False, True])
+def test_zoom_uncertainty_window_stays_within_source_limits(near_low_limit):
+    source = _TrackingSource()
+    scanner = ResonanceScanner(source)
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._zoom_grid_spacing = 40_000
+    resonance = (
+        source.f_min_hz + 1000 if near_low_limit else source.f_max_hz - 1000
+    )
+    scanner._narrow_around(resonance, 1000)
+    assert scanner._f_lo >= source.f_min_hz
+    assert scanner._f_hi <= source.f_max_hz
+    assert scanner._f_lo == pytest.approx(resonance - 1000)
+    assert scanner._f_hi == pytest.approx(resonance + 1000)
+
+
+def test_zoom_resolves_bandwidth_below_good_scan_spacing_floor():
+    scanner = ResonanceScanner(_TrackingSource())
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._zoom_grid_spacing = 10_000
+    scanner._bint_last = 1000
+    scanner._narrow_around(50e6, 1000)
+    previous_spacing = 10_000
+    for _ in range(6):
+        cfg, grid, _ = scanner._measure()
+        spacing = float(np.max(np.diff(grid)))
+        assert len(grid) >= 8
+        assert cfg.points_per_segment <= 101
+        assert spacing <= max(previous_spacing / 4, 1000 / 5) + 1e-8
+        if spacing <= 1000 / 5:
+            break
+        previous_spacing = spacing
+        scanner._zoom_grid_spacing = spacing
+        scanner._narrow_around(50e6, 1000)
+    assert spacing <= 1000 / 5
+    assert scanner._step_ratio < vna_scan_peter.MIN_STEP_RATIO
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_arc"),
+    [(ScanState.GOOD_SCAN, 270.0), (ScanState.ZOOM_SCAN, 313.1963219673849)],
+)
+def test_good_targets_270_degrees_while_zoom_keeps_margin(state, expected_arc):
+    scanner = ResonanceScanner(_TrackingSource())
+    scanner._state = state
+    scanner._bint_last = 100e3
+    scanner._narrow_around(7e6, 100e3)
+    _, grid, _ = scanner._measure()
+    phase = 2 * np.arctan(2 * (grid - 7e6) / 100e3)
+    gamma = 0.4 + 0.5 * np.exp(1j * (np.pi + phase))
+    center, _ = vna_scan_peter._fit_circle(gamma)
+    angles = np.unwrap(np.angle(gamma - center))
+    arc = np.degrees(np.max(angles) - np.min(angles))
+    assert arc == pytest.approx(expected_arc, abs=0.01)
+
+
 def test_scanner_updates_live_point_density_without_reset():
     scanner = ResonanceScanner(_TrackingSource(), avg=3, pts=12)
-    scanner._state = ScanState.ZOOM_SCAN
+    scanner._state = ScanState.GOOD_SCAN
     scanner._narrow_around(7e6, 100e3)
     _, old_grid, old_gamma = scanner._measure()
     scanner._average_good_sweeps(old_grid, old_gamma)
     window = (scanner._f_lo, scanner._f_hi)
     spacings = []
-    for pts in (8, 24, 101):
+    for pts in (4, 24, 101):
         scanner.set_points(pts)
         _, grid, _ = scanner._measure()
         spacings.append(float(np.max(np.diff(grid))))
         assert (grid[0], grid[-1]) == pytest.approx(window)
-        assert scanner.state == ScanState.ZOOM_SCAN
+        assert scanner.state == ScanState.GOOD_SCAN
         assert np.max(np.diff(grid) / grid[:-1]) <= scanner._step_ratio * (1 + 1e-10)
     assert spacings[1] < 0.4 * spacings[0]
     assert spacings[2] < 0.4 * spacings[1]
@@ -256,13 +431,52 @@ def test_scanner_updates_live_point_density_without_reset():
     assert count == 2
 
 
-@pytest.mark.parametrize("pts", [7, 102])
+@pytest.mark.parametrize("pts", [3, 102])
 def test_scanner_rejects_points_outside_limits(pts):
-    with pytest.raises(ValueError, match="between 8 and 101"):
+    with pytest.raises(ValueError, match="between 4 and 101"):
         ResonanceScanner(_TrackingSource(), pts=pts)
     scanner = ResonanceScanner(_TrackingSource())
-    with pytest.raises(ValueError, match="between 8 and 101"):
+    with pytest.raises(ValueError, match="between 4 and 101"):
         scanner.set_points(pts)
+
+
+@pytest.mark.parametrize("count", [4, 5])
+def test_sparse_sweep_detects_resonance_without_detecting_cable_phase(count):
+    frequencies = np.linspace(6.9e6, 7.1e6, count)
+    phase = 2 * np.arctan(2 * (frequencies - 7e6) / 100e3)
+    gamma = 0.4 + 0.5 * np.exp(1j * (np.pi + phase))
+    detected = vna_scan_peter._detect(frequencies, gamma)
+    assert detected is not None
+    assert abs(detected - 7e6) <= np.max(np.diff(frequencies))
+    assert vna_scan_peter._circle_feasible(gamma)
+    cable_only = 0.5 * np.exp(-1j * 4 * np.pi * frequencies * 50e-9)
+    assert vna_scan_peter._detect(frequencies, cable_only) is None
+
+
+@pytest.mark.parametrize("initial_points", [4, 12])
+def test_good_scan_tracks_with_four_point_target(monkeypatch, initial_points):
+    source = _TrackingSource()
+
+    def measure(frequencies):
+        phase = 2 * np.arctan(2 * (frequencies - 7e6) / 100e3)
+        return 0.4 + 0.5 * np.exp(1j * (np.pi + phase))
+
+    monkeypatch.setattr(source, "measure", measure)
+    scanner = ResonanceScanner(source, pts=initial_points)
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._f_res = 7e6
+    scanner._tau_best = 0.0
+    scanner._bint_last = 100e3
+    scanner._narrow_around(7e6, 100e3)
+    if initial_points == 12:
+        assert len(scanner.step().grid) > 10
+        scanner.set_points(4)
+    for _ in range(3):
+        result = scanner.step()
+        assert result.state_after == ScanState.GOOD_SCAN
+        assert result.circle_ok
+        assert 4 <= len(result.grid) <= 6
+        assert result.bint_est == pytest.approx(100e3)
 
 
 def test_good_scan_aligns_shifted_grids_without_extrapolation(

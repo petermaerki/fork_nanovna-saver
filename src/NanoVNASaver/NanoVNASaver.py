@@ -19,7 +19,9 @@
 import contextlib
 import logging
 import threading
-from time import localtime, strftime
+from datetime import datetime
+from pathlib import Path
+from time import localtime, monotonic, strftime
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QObject
@@ -67,6 +69,8 @@ from .SweepWorker import SweepWorker
 from .Touchstone import Touchstone
 from .vna_resonance.resonance_canvas import ResonanceCanvas
 from .vna_resonance.resonance_worker import ResonanceScanThread
+from .vna_resonance import vna_scan_peter
+from .vna_resonance.utils import DEBUG_SEARCH_DIR
 from .vna_resonance.vna_scan_peter import ScanResult, ScanState
 from .Windows import (
     AboutWindow,
@@ -110,6 +114,10 @@ class NanoVNASaver(QWidget):
         self.worker.signals.sweep_error.connect(self.showSweepError)
 
         self._resonance_scan_thread: ResonanceScanThread | None = None
+        self._resonance_search_started_at: float | None = None
+        self._resonance_time_to_good: float | None = None
+        self._debug_search_dir: Path | None = None
+        self._resonance_step_count = 0
 
         self.markers: list[Marker] = []
         self.marker_ref = False
@@ -461,11 +469,14 @@ class NanoVNASaver(QWidget):
         resonance_step_layout.addWidget(self.inp_resonance_avg)
         resonance_step_layout.addWidget(QtWidgets.QLabel("pts:"))
         self.inp_resonance_pts = QtWidgets.QSpinBox()
-        self.inp_resonance_pts.setRange(8, 101)
+        self.inp_resonance_pts.setRange(
+            vna_scan_peter.GOOD_PTS_MIN, vna_scan_peter.GOOD_PTS_MAX
+        )
         self.inp_resonance_pts.setValue(12)
         self.inp_resonance_pts.setFixedWidth(55)
         self.inp_resonance_pts.setToolTip(
-            "Target point density during zoom and tracking (8-101). "
+            "Target point density during good_scan only "
+            f"({vna_scan_peter.GOOD_PTS_MIN}-{vna_scan_peter.GOOD_PTS_MAX}). "
             "Applied during search without restarting."
         )
         self.inp_resonance_pts.valueChanged.connect(self._on_resonance_pts_changed)
@@ -655,6 +666,8 @@ class NanoVNASaver(QWidget):
 
     def _on_search_resonance_toggled(self, checked: bool) -> None:
         if checked:
+            self._resonance_search_started_at = monotonic()
+            self._resonance_time_to_good = None
             if self.worker.isRunning():
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -681,6 +694,8 @@ class NanoVNASaver(QWidget):
                 self, f_min, f_max, step_ratio, avg=avg,
                 pts=self.inp_resonance_pts.value(),
             )
+            self._debug_search_dir = None
+            self._resonance_step_count = 0
             self._resonance_scan_thread.step_done.connect(self._on_resonance_step)
             self._resonance_scan_thread.scan_error.connect(
                 lambda msg: QtWidgets.QMessageBox.warning(self, "Resonance scan error", msg)
@@ -693,6 +708,8 @@ class NanoVNASaver(QWidget):
             self.lbl_resonance_state.setText("initial_scan …")
             self.lbl_resonance_state.setStyleSheet("color: #f0c000; font-style: italic;")
         else:
+            self._resonance_search_started_at = None
+            self._resonance_time_to_good = None
             if self._resonance_scan_thread is not None:
                 thread = self._resonance_scan_thread
                 self._resonance_scan_thread = None
@@ -703,6 +720,16 @@ class NanoVNASaver(QWidget):
             self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
 
     def _on_resonance_step(self, result: "ScanResult") -> None:
+        # Capture first GOOD before rendering or debug exports add latency.
+        if (
+            result.state_after == ScanState.GOOD_SCAN
+            and self._resonance_time_to_good is None
+            and self._resonance_search_started_at is not None
+        ):
+            self._resonance_time_to_good = (
+                monotonic() - self._resonance_search_started_at
+            )
+
         from .RFTools import Datapoint
 
         data11 = [
@@ -712,6 +739,25 @@ class NanoVNASaver(QWidget):
         self.saveData(data11, [])
         self.dataUpdated()
         self.resonance_canvas.update_plot(result)
+        self._resonance_step_count += 1
+        if vna_scan_peter.debug_save_search_svg:
+            if self._debug_search_dir is None:
+                self._debug_search_dir = DEBUG_SEARCH_DIR / datetime.now().strftime(
+                    "%Y%m%d_%H%M%S_%f"
+                )
+                logger.info("Search debug output: %s", self._debug_search_dir)
+            try:
+                svg_path = vna_scan_peter.save_search_svg(
+                    result, self._resonance_step_count, self._debug_search_dir
+                )
+                touchstone = Touchstone(str(svg_path.with_suffix(".s1p")))
+                touchstone.sdata[0] = data11
+                touchstone.save(1)
+            except OSError as exc:
+                logger.exception("Error saving search debug files: %s", exc)
+                QtWidgets.QMessageBox.warning(
+                    self, "Search debug save error", str(exc)
+                )
 
         state = result.state_after.value
         cfg = result.cfg
@@ -726,6 +772,8 @@ class NanoVNASaver(QWidget):
         )
         if result.averaged_sweeps > 1:
             state_text += f" avg={result.averaged_sweeps}"
+        if self._resonance_time_to_good is not None:
+            state_text += f" (time to good {self._resonance_time_to_good:.2f} s)"
         color = {
             "initial_scan": "#f0c000",
             "zoom_scan":    "#44aaff",

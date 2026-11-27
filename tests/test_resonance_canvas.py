@@ -3,7 +3,9 @@
 from importlib import import_module
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, call
+from xml.etree import ElementTree
 
+import matplotlib
 import numpy as np
 import pytest
 from matplotlib.backend_bases import ResizeEvent
@@ -33,6 +35,7 @@ from NanoVNASaver.vna_resonance.vna_scan_peter import (
 @pytest.fixture
 def canvas(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(vna_scan_peter, "debug_save_search_svg", False)
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
@@ -325,11 +328,20 @@ def test_target_field_updates_bar_and_reports_invalid_input(canvas, monkeypatch)
     assert warning.call_count == 5
 
 
-def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
+def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeypatch):
     from NanoVNASaver.NanoVNASaver import NanoVNASaver
 
     thread = Mock()
     thread_factory = Mock(return_value=thread)
+    clock = [100.0]
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    monkeypatch.setattr(main_window, "monotonic", lambda: clock[0])
+
+    def create_thread(*args, **kwargs):
+        clock[0] += 0.1
+        return thread
+
+    thread_factory.side_effect = create_thread
     monkeypatch.setattr(
         import_module("NanoVNASaver.NanoVNASaver"),
         "ResonanceScanThread",
@@ -354,6 +366,9 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
         charts_tabs=tabs,
         _resonance_scan_thread=None,
         _on_resonance_step=Mock(),
+        saveData=Mock(),
+        dataUpdated=Mock(side_effect=lambda: clock.__setitem__(0, clock[0] + 0.02)),
+        sweep_control=Mock(),
     )
     window._read_resonance_avg = MethodType(
         NanoVNASaver._read_resonance_avg, window
@@ -368,12 +383,42 @@ def test_search_resonance_selects_tab_only_when_enabled(canvas, monkeypatch):
         window, 1500000.0, 60000000.0, 1.0679, avg=7, pts=12
     )
     thread.start.assert_called_once()
+    assert window._resonance_search_started_at == 100.0
+    assert window._resonance_time_to_good is None
+
+    clock[0] = 100.15
+    NanoVNASaver._on_resonance_step(
+        window, _swr_result(state_after=ScanState.ZOOM_SCAN)
+    )
+    assert "time to good" not in window.lbl_resonance_state.text()
+    clock[0] = 100.34
+    NanoVNASaver._on_resonance_step(window, _swr_result())
+    assert window.lbl_resonance_state.text() == (
+        "good_scan 1seg 31pts (time to good 0.34 s)"
+    )
+    clock[0] = 110.0
+    averaged = _swr_result()
+    averaged.averaged_sweeps = 2
+    NanoVNASaver._on_resonance_step(window, averaged)
+    assert window.lbl_resonance_state.text() == (
+        "good_scan 1seg 31pts avg=2 (time to good 0.34 s)"
+    )
 
     tabs.setCurrentWidget(charts)
     checkbox.setChecked(False)
     assert tabs.currentWidget() is charts
     thread.stop.assert_called_once()
     thread.wait.assert_called_once()
+    assert window._resonance_search_started_at is None
+    assert window._resonance_time_to_good is None
+
+    clock[0] = 200.0
+    checkbox.setChecked(True)
+    assert window._resonance_time_to_good is None
+    clock[0] = 200.52
+    NanoVNASaver._on_resonance_step(window, _swr_result())
+    assert window.lbl_resonance_state.text().endswith("(time to good 0.52 s)")
+    checkbox.setChecked(False)
     canvas.setParent(None)
 
 
@@ -479,7 +524,7 @@ def test_resonance_thread_passes_live_controls(canvas, monkeypatch):
         nonlocal steps
         steps += 1
         if steps == 1:
-            thread.set_points(24)
+            thread.set_points(4)
         else:
             thread.stop()
         return _swr_result()
@@ -489,8 +534,8 @@ def test_resonance_thread_passes_live_controls(canvas, monkeypatch):
     monkeypatch.setattr(worker, "NanoVnaResonanceScanner", factory)
     thread.run()
     factory.assert_called_once_with(app, 1.5e6, 60e6, 1.0679, avg=7, pts=12)
-    scanner.set_points.assert_has_calls([call(12), call(24)])
-    with pytest.raises(ValueError, match="between 8 and 101"):
+    scanner.set_points.assert_has_calls([call(12), call(4)])
+    with pytest.raises(ValueError, match="between 4 and 101"):
         thread.set_points(102)
 
 
@@ -517,6 +562,9 @@ def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
         resonance_canvas=canvas,
         sweep_control=Mock(),
         lbl_resonance_state=QLabel(),
+        _resonance_step_count=0,
+        _resonance_search_started_at=None,
+        _resonance_time_to_good=None,
     )
 
     NanoVNASaver._on_resonance_step(window, result)
@@ -526,6 +574,82 @@ def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
         expected_state += f" avg={averaged_sweeps}"
     assert window.lbl_resonance_state.text() == expected_state
     assert "#00cc44" in window.lbl_resonance_state.styleSheet()
+
+
+def test_search_debug_saves_svg_and_matching_s1p_for_each_sweep(
+    canvas, monkeypatch, tmp_path
+):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    monkeypatch.setattr(main_window, "DEBUG_SEARCH_DIR", tmp_path)
+    window = SimpleNamespace(
+        saveData=Mock(),
+        dataUpdated=Mock(),
+        resonance_canvas=canvas,
+        sweep_control=Mock(),
+        lbl_resonance_state=QLabel(),
+        _resonance_step_count=0,
+        _debug_search_dir=None,
+        _resonance_search_started_at=None,
+        _resonance_time_to_good=None,
+    )
+    monkeypatch.setattr(vna_scan_peter, "debug_save_search_svg", False)
+    main_window.NanoVNASaver._on_resonance_step(window, _swr_result())
+    assert not list(tmp_path.iterdir())
+
+    monkeypatch.setattr(vna_scan_peter, "debug_save_search_svg", True)
+    results = [
+        _swr_result(
+            state_before=ScanState.INITIAL_SCAN, state_after=ScanState.ZOOM_SCAN
+        ),
+        _swr_result(state_before=ScanState.ZOOM_SCAN),
+        _swr_result(),
+    ]
+    results[0].circle_ok = False
+    results[0].tau_s = None
+    results[-1].averaged_sweeps = 3
+    with matplotlib.rc_context({"backend": "svg"}):
+        for step, result in enumerate(results, start=2):
+            main_window.NanoVNASaver._on_resonance_step(window, result)
+            stem = vna_scan_peter._svg_stem(step, result)
+            svg = window._debug_search_dir / f"{stem}.svg"
+            s1p = svg.with_suffix(".s1p")
+            assert ElementTree.parse(svg).getroot().tag.endswith("svg")
+            frequencies, gamma = vna_scan_peter.parse_s1p(s1p)
+            np.testing.assert_array_equal(frequencies, result.grid.astype(int))
+            np.testing.assert_allclose(gamma, result.gamma)
+            assert matplotlib.get_backend() == "svg"
+    assert len(list(tmp_path.iterdir())) == 1
+    assert len(list(tmp_path.rglob("*.svg"))) == 3
+    assert len(list(tmp_path.rglob("*.s1p"))) == 3
+
+
+@pytest.mark.parametrize("failed_export", ["svg", "s1p"])
+def test_search_debug_reports_save_errors(
+    canvas, monkeypatch, tmp_path, failed_export
+):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    monkeypatch.setattr(vna_scan_peter, "debug_save_search_svg", True)
+    warning = Mock()
+    monkeypatch.setattr(main_window.QtWidgets.QMessageBox, "warning", warning)
+    if failed_export == "svg":
+        monkeypatch.setattr(
+            vna_scan_peter, "save_search_svg",
+            Mock(side_effect=OSError("write failed")),
+        )
+    else:
+        monkeypatch.setattr(
+            main_window.Touchstone, "save",
+            Mock(side_effect=OSError("write failed")),
+        )
+    window = SimpleNamespace(
+        saveData=Mock(), dataUpdated=Mock(), resonance_canvas=canvas,
+        sweep_control=Mock(), lbl_resonance_state=QLabel(),
+        _resonance_step_count=0, _debug_search_dir=tmp_path,
+        _resonance_search_started_at=None, _resonance_time_to_good=None,
+    )
+    main_window.NanoVNASaver._on_resonance_step(window, _swr_result())
+    warning.assert_called_once_with(window, "Search debug save error", "write failed")
+    window.dataUpdated.assert_called_once()
 
 
 def test_sweep_finished_updates_controls_and_markers_without_restarting(canvas):
@@ -618,7 +742,7 @@ def test_swr_xlim_updates_immediately_for_zoom_and_large_jumps(
 
 @pytest.fixture
 def averaging_scanner(monkeypatch):
-    monkeypatch.setattr(vna_scan_peter, "TARGET_PTS", 8)
+    monkeypatch.setattr(vna_scan_peter, "GOOD_PTS", 8)
     source = SimpleNamespace(f_min_hz=1.5e6, f_max_hz=60e6, measure=Mock())
     scanner = ResonanceScanner(source, avg=200)
     scanner._state = ScanState.GOOD_SCAN
@@ -717,6 +841,6 @@ def test_swr_red_points_move_with_grid_even_without_measurement_noise(
         positions.append(drawn[point].copy())
     canvas._canvas.draw()
     positions = np.array(positions)
-    assert np.ptp(positions[:, 0]) > 0.001
+    assert len(np.unique(positions[:, 0])) == 2
     assert np.ptp(positions[:, 1]) > 0.1
     print(f"Noiseless moving-grid SWR variation: {np.ptp(positions[:, 1]):.6f}")

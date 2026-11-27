@@ -182,6 +182,13 @@ class ResonanceCanvas(QWidget):
                 [center.imag - dy, center.imag + dy],
                 color=_BLUE, linewidth=6.0, zorder=3,
             )
+            tip_x, tip_y = center.real + dx, center.imag + dy
+            for side in (-1, 1):
+                ax.plot(
+                    [tip_x - 0.25 * dx + side * 0.15 * dy, tip_x],
+                    [tip_y - 0.25 * dy - side * 0.15 * dx, tip_y],
+                    color=_BLUE, linewidth=6.0, zorder=3,
+                )
 
     def _draw_swr(self, result: "ScanResult") -> None:
         ax = self._ax_swr

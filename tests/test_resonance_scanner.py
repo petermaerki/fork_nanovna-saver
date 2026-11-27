@@ -81,6 +81,38 @@ def test_resonance_scanner_runs_without_error(s1p_path):
         pytest.fail(f"{s1p_path.stem}: did not reach GOOD_SCAN within 20 steps")
 
 
+@pytest.mark.parametrize("pts", [4, 12])
+@pytest.mark.parametrize(
+    ("name", "expected_hz"),
+    [
+        ("20261127_1632_tubby_unterkoppelt_29p0MHz.s1p", 29.045e6),
+        ("20261127_1638_tubby_unterkoppelt_zwei_resonanzen_9p4MHz.s1p", 29.045e6),
+        ("20261127_1645_tubby_ueberkoppelt_zwei_resonanzen_9p5MHz.s1p", 9.548e6),
+        ("20261127_1652_tubby_ueberkoppelt_5p6MHz.s1p", 5.65e6),
+        ("20261127_1656_tubby_unterkoppelt_5p6MHz.s1p", 5.621e6),
+    ],
+)
+def test_recorded_weak_and_strong_coupling_tracks_stably(name, expected_hz, pts):
+    path = RAW_DATA_DIR / name
+    if not path.is_file():
+        pytest.skip("recorded measurement not available")
+    scanner = ResonanceScanner(FileDataSource(path), pts=pts)
+    for _ in range(20):
+        result = scanner.step()
+        if result.state_after == ScanState.GOOD_SCAN:
+            break
+    assert result.state_after == ScanState.GOOD_SCAN
+
+    frequencies = []
+    for _ in range(6):
+        result = scanner.step()
+        assert result.state_after == ScanState.GOOD_SCAN
+        assert result.f_res is not None
+        frequencies.append(result.f_res)
+    assert np.mean(frequencies) == pytest.approx(expected_hz, abs=5e3)
+    assert np.ptp(frequencies) < 1e3
+
+
 class _TrackingSource(DataSource):
     @property
     def f_min_hz(self) -> float:
@@ -476,6 +508,134 @@ def test_sparse_sweep_detects_resonance_without_detecting_cable_phase(count):
     assert vna_scan_peter._circle_feasible(gamma)
     cable_only = 0.5 * np.exp(-1j * 4 * np.pi * frequencies * 50e-9)
     assert vna_scan_peter._detect(frequencies, cable_only) is None
+
+
+def test_initial_scan_prefers_clear_resonance_dip_over_cable_ripple():
+    frequencies = np.linspace(1.5e6, 60e6, 111)
+    phase = (
+        -4 * np.pi * 20e-9 * frequencies
+        + 0.3 * np.sin(2 * np.pi * frequencies / 8e6)
+        * (frequencies / 60e6) ** 2
+        + 0.02 * np.arctan(2 * (frequencies - 12.4e6) / 150e3)
+    )
+    magnitude = 0.9 - 0.24 * np.exp(-((frequencies - 12.4e6) / 300e3) ** 2)
+    gamma = magnitude * np.exp(1j * phase)
+    source = _TrackingSource()
+    scanner = ResonanceScanner(source)
+    cfg = SweepConfig(1, len(frequencies), [frequencies[0]], [frequencies[-1]], 1.01)
+    scanner._measure = lambda: (cfg, frequencies, gamma)
+
+    result = scanner.step()
+
+    assert result.state_after == ScanState.ZOOM_SCAN
+    assert abs(result.f_res - 12.4e6) < 400e3
+    assert scanner._f_lo < 12.4e6 < scanner._f_hi
+
+
+@pytest.mark.parametrize(("center", "radius"), [(0.85, 0.01), (0.85, 0.1), (0.15, 0.8)])
+@pytest.mark.parametrize("pts", [4, 12])
+def test_good_scan_accepts_small_and_large_resonance_circles(
+    monkeypatch, center, radius, pts
+):
+    source = _TrackingSource()
+
+    def measure(frequencies):
+        phase = 2 * np.arctan(2 * (frequencies - 7e6) / 100e3)
+        return center + radius * np.exp(1j * (np.pi + phase))
+
+    monkeypatch.setattr(source, "measure", measure)
+    scanner = ResonanceScanner(source, pts=pts)
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._f_res = 7e6
+    scanner._tau_best = 0.0
+    scanner._bint_last = 100e3
+    scanner._narrow_around(7e6, 100e3)
+
+    for _ in range(3):
+        result = scanner.step()
+        assert result.state_after == ScanState.GOOD_SCAN
+        assert result.circle_ok
+        assert result.f_res == pytest.approx(7e6, abs=40e3)
+        assert result.bint_est == pytest.approx(100e3, rel=0.05)
+
+
+def test_zoom_scan_resolves_weak_resonance(monkeypatch):
+    source = _TrackingSource()
+    monkeypatch.setattr(
+        source, "measure",
+        lambda frequencies: 0.85 + 0.01 * np.exp(
+            1j * (np.pi + 2 * np.arctan(2 * (frequencies - 7e6) / 100e3))
+        ),
+    )
+    scanner = ResonanceScanner(source)
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._f_res = 7e6
+    scanner._tau_best = 0.0
+    scanner._zoom_grid_spacing = 100e3
+    scanner._narrow_around(7e6, None)
+
+    for _ in range(5):
+        result = scanner.step()
+        assert result.state_after != ScanState.INITIAL_SCAN
+        if result.state_after == ScanState.GOOD_SCAN:
+            break
+    assert result.state_after == ScanState.GOOD_SCAN
+    assert result.f_res == pytest.approx(7e6, abs=1000)
+
+
+def test_good_scan_still_restarts_when_signal_has_no_resonance(monkeypatch):
+    source = _TrackingSource()
+    monkeypatch.setattr(source, "measure", lambda grid: np.full(len(grid), 0.8 + 0j))
+    scanner = ResonanceScanner(source)
+    scanner._state = ScanState.GOOD_SCAN
+    scanner._f_res = 7e6
+    scanner._tau_best = 0.0
+    scanner._bint_last = 100e3
+    scanner._narrow_around(7e6, 100e3)
+
+    assert scanner.step().state_after == ScanState.INITIAL_SCAN
+
+
+@pytest.mark.parametrize("count", [4, 12])
+def test_circle_fit_rejects_noise_and_resonance_outside_window(count):
+    frequencies = np.linspace(7e6 - 120710, 7e6 + 120710, count)
+    rng = np.random.default_rng(2026)
+    for _ in range(200):
+        noise = 0.001 * (rng.normal(size=count) + 1j * rng.normal(size=count))
+        assert vna_scan_peter._resolved_circle(frequencies, 0.8 + noise, 0) is None
+
+    phase = 2 * np.arctan(2 * (frequencies - 7.3e6) / 100e3)
+    outside = 0.85 + 0.01 * np.exp(1j * (np.pi + phase))
+    assert vna_scan_peter._resolved_circle(frequencies, outside, 0) is None
+
+
+@pytest.mark.parametrize("count", [4, 12])
+def test_circle_fit_accepts_noisy_weak_resonance_with_cable_delay(count):
+    frequencies = np.linspace(7e6 - 120710, 7e6 + 120710, count)
+    rng = np.random.default_rng(2026)
+    phase = 2 * np.arctan(2 * (frequencies - 7e6) / 100e3)
+    delay = 50e-9
+    for _ in range(20):
+        noise = 0.0002 * (rng.normal(size=count) + 1j * rng.normal(size=count))
+        gamma = (0.85 + 0.01 * np.exp(1j * (np.pi + phase)) + noise) * np.exp(
+            -1j * 4 * np.pi * frequencies * delay
+        )
+        fitted = vna_scan_peter._resolved_circle(frequencies, gamma, delay)
+        assert fitted is not None
+        assert fitted[0] == pytest.approx(7e6, abs=10e3)
+        assert fitted[1] == pytest.approx(100e3, rel=0.1)
+
+
+def test_circle_fit_failure_is_logged_and_rejected(monkeypatch, caplog):
+    def fail_fit(_gamma):
+        raise np.linalg.LinAlgError("fit failed")
+
+    monkeypatch.setattr(vna_scan_peter, "_fit_circle", fail_fit)
+    frequencies = np.linspace(6.9e6, 7.1e6, 4)
+    gamma = np.exp(1j * np.linspace(-1, 1, 4))
+
+    assert vna_scan_peter._resolved_circle(frequencies, gamma, 0) is None
+    assert "Could not fit resonance circle" in caplog.text
 
 
 @pytest.mark.parametrize("initial_points", [4, 12])

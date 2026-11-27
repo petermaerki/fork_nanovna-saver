@@ -80,6 +80,7 @@ def test_fast_vna_setting_is_applied_after_connect(canvas, monkeypatch, fast):
 
 
 @pytest.mark.parametrize("circle_ok", [False, True])
+@pytest.mark.parametrize("rotation", [0.0, 0.7])
 @pytest.mark.parametrize(
     ("state", "color"),
     [
@@ -88,7 +89,7 @@ def test_fast_vna_setting_is_applied_after_connect(canvas, monkeypatch, fast):
         (ScanState.GOOD_SCAN, "#00aa00"),
     ],
 )
-def test_canvas_update_and_clear(canvas, circle_ok, state, color):
+def test_canvas_update_and_clear(canvas, circle_ok, rotation, state, color):
     frequencies = np.linspace(6.9e6, 7.1e6, 31)
     phase = 2 * np.arctan(2 * (frequencies - 7e6) / 50e3)
     result = ScanResult(
@@ -96,7 +97,7 @@ def test_canvas_update_and_clear(canvas, circle_ok, state, color):
         state_after=state,
         cfg=SweepConfig(1, 31, [6.9e6], [7.1e6], 1.001),
         grid=frequencies,
-        gamma=0.4 + 0.5 * np.exp(1j * (np.pi + phase)),
+        gamma=(0.4 + 0.5 * np.exp(1j * (np.pi + phase))) * np.exp(1j * rotation),
         f_res=7e6,
         tau_s=0.0 if circle_ok else None,
         bint_est=50e3 if circle_ok else None,
@@ -121,7 +122,7 @@ def test_canvas_update_and_clear(canvas, circle_ok, state, color):
             assert text == "f 7.000000 MHz   Bint 50.000 kHz   Q 140"
             assert to_rgba(canvas._ax_info.texts[0].get_color()) == to_rgba("black")
             assert "\n" not in text
-            circle = canvas._ax_smith.lines[-2]
+            circle = canvas._ax_smith.lines[-4]
             assert to_rgba(circle.get_color()) == to_rgba(color)
             assert np.allclose(
                 [circle.get_xdata()[0], circle.get_ydata()[0]],
@@ -130,6 +131,21 @@ def test_canvas_update_and_clear(canvas, circle_ok, state, color):
             assert to_rgba(canvas._ax_swr.lines[-2].get_color()) == to_rgba(
                 color
             )
+            shaft, head_a, head_b = canvas._ax_smith.lines[-3:]
+            tip = np.array([shaft.get_xdata()[-1], shaft.get_ydata()[-1]])
+            center = 0.4 * np.exp(1j * rotation)
+            assert abs(complex(*tip)) < abs(
+                complex(shaft.get_xdata()[0], shaft.get_ydata()[0])
+            )
+            assert abs(complex(*tip) - center) == pytest.approx(0.5)
+            for head in (head_a, head_b):
+                assert to_rgba(head.get_color()) == to_rgba(shaft.get_color())
+                assert [head.get_xdata()[-1], head.get_ydata()[-1]] == pytest.approx(tip)
+            base_a = np.array([head_a.get_xdata()[0], head_a.get_ydata()[0]])
+            base_b = np.array([head_b.get_xdata()[0], head_b.get_ydata()[0]])
+            direction = tip - np.array([center.real, center.imag])
+            assert (base_a + base_b) / 2 == pytest.approx(tip - 0.25 * direction)
+            assert np.dot(base_a - base_b, direction) == pytest.approx(0, abs=1e-12)
             renderer = canvas._canvas.get_renderer()
             bounds = canvas._ax_info.texts[0].get_window_extent(renderer)
             available = canvas._ax_info.get_window_extent(renderer)
@@ -1111,6 +1127,7 @@ def averaging_scanner(monkeypatch):
     scanner._bint_last = 5000.0
     scanner._narrow_around(7e6, 5000.0)
     monkeypatch.setattr(vna_scan_peter, "_detect", lambda *_: 7e6)
+    monkeypatch.setattr(vna_scan_peter, "_resolved_circle", lambda *_: None)
     monkeypatch.setattr(vna_scan_peter, "_estimate_bint", lambda *_: 5000.0)
     return scanner, source
 

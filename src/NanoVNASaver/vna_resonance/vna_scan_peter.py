@@ -53,6 +53,7 @@ Without a valid circle, the SVG shows phase/SWR; otherwise it shows Smith/SWR.
 from __future__ import annotations
 
 import enum
+import logging
 import math
 import shutil
 from typing import TYPE_CHECKING
@@ -62,6 +63,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.signal import find_peaks
+
+logger = logging.getLogger(__name__)
 
 try:
     from .utils import RAW_DATA_DIR, TESTS_DIR, SweepConfig, grid as compute_grid, parse_s1p
@@ -221,6 +225,19 @@ def _detect(grid: np.ndarray, gamma_grid: np.ndarray) -> float | None:
     return float(grid[i] + t * (grid[i + 1] - grid[i]))
 
 
+def _detect_initial(grid: np.ndarray, gamma_grid: np.ndarray) -> float | None:
+    detected = _detect(grid, gamma_grid)
+    if detected is None:
+        return None
+    peaks, properties = find_peaks(-np.abs(gamma_grid), prominence=0.01)
+    if len(peaks):
+        i = int(peaks[np.argmax(properties["prominences"])])
+        steps = np.abs(np.diff(_detrended_phase(grid, gamma_grid)))
+        if max(steps[i - 1], steps[i]) >= 0.25 * np.max(steps):
+            return float(grid[i])
+    return detected
+
+
 def _circle_feasible(gamma_grid: np.ndarray) -> bool:
     if len(gamma_grid) < _CIRCLE_MIN_PTS:
         return False
@@ -269,12 +286,87 @@ def _compute_fres_bint(freqs_hz: np.ndarray, gamma: np.ndarray) -> tuple[float, 
     return f_res, bint
 
 
+def _resolved_circle(
+    grid: np.ndarray, gamma_grid: np.ndarray, tau_s: float | None
+) -> tuple[float, float] | None:
+    if (
+        tau_s is None
+        or not math.isfinite(tau_s)
+        or len(grid) < _CIRCLE_MIN_PTS
+        or not np.all(np.isfinite(grid))
+        or not np.all(np.isfinite(gamma_grid))
+    ):
+        return None
+    gamma = gamma_grid * np.exp(1j * 4.0 * np.pi * grid * tau_s)
+    if np.max(np.abs(gamma - gamma[0])) < 1e-8:
+        return None
+    try:
+        center, radius = _fit_circle(gamma)
+    except np.linalg.LinAlgError:
+        logger.warning("Could not fit resonance circle", exc_info=True)
+        return None
+    if radius <= 0 or abs(center) < radius * 1e-6:
+        return None
+    residual = np.sqrt(np.mean((np.abs(gamma - center) - radius) ** 2))
+    angles = np.unwrap(np.angle(gamma - center))
+    steps = np.diff(angles)
+    if (
+        residual > 0.05 * radius
+        or np.ptp(angles) < 2.0
+        or min(np.count_nonzero(steps > 0), np.count_nonzero(steps < 0))
+        > len(steps) * 0.1
+    ):
+        return None
+    try:
+        f_res, bint = _compute_fres_bint(grid, gamma)
+        if len(grid) == _CIRCLE_MIN_PTS:
+            # Four noisy points can fit a circle by chance; also check the
+            # expected frequency progression around the resonance circle.
+            x = np.tan(np.unwrap(np.angle(gamma - center) - np.angle(-center)) / 2)
+            weights = 1.0 / (1.0 + x**2)
+            sw = np.sqrt(weights)
+            design = np.column_stack([sw, sw * x])
+            coeffs, _, _, _ = np.linalg.lstsq(design, sw * grid, rcond=None)
+            error = np.sqrt(np.average((grid - (coeffs[0] + coeffs[1] * x)) ** 2,
+                                       weights=weights))
+            if error > 0.035 * (grid[-1] - grid[0]):
+                return None
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError, ZeroDivisionError):
+        logger.warning("Could not estimate resonance circle parameters", exc_info=True)
+        return None
+    if not (grid[0] <= f_res <= grid[-1] and math.isfinite(bint) and bint > 0):
+        return None
+    return f_res, bint
+
+
+def _detect_tracked(
+    grid: np.ndarray, gamma_grid: np.ndarray, tau_s: float | None,
+    *, prefer_fit: bool = False,
+) -> tuple[float | None, bool]:
+    detected = _detect(grid, gamma_grid)
+    circle_ok = _circle_feasible(gamma_grid)
+    fitted = _resolved_circle(grid, gamma_grid, tau_s)
+    if fitted is not None:
+        fitted_f, _ = fitted
+        if (
+            prefer_fit
+            or detected is None
+            or not circle_ok
+            or abs(fitted_f - detected) > 2 * _grid_spacing_at(grid, fitted_f)
+        ):
+            detected = fitted_f
+        circle_ok = True
+    return detected, circle_ok
+
+
 def _estimate_bint(
     grid: np.ndarray,
     gamma_grid: np.ndarray,
     tau_s: float,
 ) -> float | None:
-    if not _circle_feasible(gamma_grid):
+    if not _circle_feasible(gamma_grid) and _resolved_circle(
+        grid, gamma_grid, tau_s
+    ) is None:
         return None
     try:
         gamma_corr = gamma_grid * np.exp(1j * 4.0 * np.pi * grid * tau_s)
@@ -349,7 +441,7 @@ class ResonanceScanner:
         self._reset()
         cfg, grid, gamma = self._measure()
         self._tau_best = _estimate_tau_linear(grid, gamma)
-        f_res = _detect(grid, gamma)
+        f_res = _detect_initial(grid, gamma)
 
         state_before = ScanState.INITIAL_SCAN
         if f_res is not None:
@@ -375,7 +467,7 @@ class ResonanceScanner:
         cfg, grid, gamma = self._measure()
         state_before = ScanState.ZOOM_SCAN
 
-        f_res = _detect(grid, gamma)
+        f_res, circle_ok = _detect_tracked(grid, gamma, self._tau_best)
         if f_res is not None:
             self._f_res = f_res
             self._zoom_grid_spacing = _grid_spacing_at(grid, f_res)
@@ -385,8 +477,6 @@ class ResonanceScanner:
             if self._f_res is not None and self._tau_best is not None
             else None
         )
-
-        circle_ok = _circle_feasible(gamma)
 
         resonance_good = (
             self._scan_is_bint_based
@@ -429,7 +519,9 @@ class ResonanceScanner:
         state_before = ScanState.GOOD_SCAN
         averaged_sweeps = 1
 
-        f_res = _detect(grid, gamma)
+        f_res, circle_ok = _detect_tracked(
+            grid, gamma, self._tau_best, prefer_fit=True
+        )
         if f_res is not None:
             self._f_res = f_res
 
@@ -440,8 +532,6 @@ class ResonanceScanner:
         )
         if bint_est is not None:
             self._bint_last = bint_est
-
-        circle_ok = _circle_feasible(gamma)
 
         if not circle_ok or f_res is None:
             # resonance_lost
@@ -460,13 +550,14 @@ class ResonanceScanner:
             )
             self._narrow_around(next_center, self._bint_last)
             gamma, averaged_sweeps = self._average_good_sweeps(grid, gamma)
-            f_res = _detect(grid, gamma)
+            f_res, circle_ok = _detect_tracked(
+                grid, gamma, self._tau_best, prefer_fit=True
+            )
             bint_est = (
                 _estimate_bint(grid, gamma, self._tau_best)
                 if f_res is not None and self._tau_best is not None
                 else None
             )
-            circle_ok = _circle_feasible(gamma)
 
         return ScanResult(
             state_before=state_before,

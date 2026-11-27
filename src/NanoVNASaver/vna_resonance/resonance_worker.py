@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -14,6 +16,7 @@ from .vna_scan_peter import (
     GOOD_PTS_MIN,
     ResonanceScanner,
     ScanResult,
+    ScanState,
 )
 
 if TYPE_CHECKING:
@@ -119,11 +122,12 @@ class NanoVnaResonanceScanner(ResonanceScanner):
 class ResonanceScanThread(QThread):
     """Background thread running the resonance scanner state machine.
 
-    Emits *step_done* after every scan step and keeps tracking until stopped.
+    Notifies the UI when a new result is available, replacing pending results
+    with newer measurements while the UI is busy.
     Averaging and point-target changes are applied before the next scan step.
     """
 
-    step_done = Signal(object)   # payload: ScanResult
+    step_done = Signal(object)   # payload: this thread
     scan_error = Signal(str)
 
     def __init__(
@@ -143,6 +147,9 @@ class ResonanceScanThread(QThread):
         self._avg = avg
         self._pts = pts
         self._stop = False
+        self._result_lock = Lock()
+        self._latest_result: ScanResult | None = None
+        self._first_good_at: float | None = None
 
     def stop(self) -> None:
         self._stop = True
@@ -156,6 +163,24 @@ class ResonanceScanThread(QThread):
         if not GOOD_PTS_MIN <= pts <= GOOD_PTS_MAX:
             raise ValueError(f"pts must be between {GOOD_PTS_MIN} and {GOOD_PTS_MAX}")
         self._pts = pts
+
+    def take_latest_result(self) -> tuple[ScanResult | None, float | None]:
+        with self._result_lock:
+            result = self._latest_result
+            self._latest_result = None
+            return result, self._first_good_at
+
+    def _publish_result(self, result: ScanResult) -> None:
+        with self._result_lock:
+            notify = self._latest_result is None
+            self._latest_result = result
+            if (
+                result.state_after == ScanState.GOOD_SCAN
+                and self._first_good_at is None
+            ):
+                self._first_good_at = monotonic()
+        if notify:
+            self.step_done.emit(self)
 
     def run(self) -> None:
         scanner = NanoVnaResonanceScanner(
@@ -174,7 +199,7 @@ class ResonanceScanThread(QThread):
                 logger.exception("Resonance scan error: %s", exc)
                 self.scan_error.emit(str(exc))
                 break
-            self.step_done.emit(result)
+            self._publish_result(result)
             # good_scan: keep looping – scanner re-centres around drifting resonance
             # resonance_lost (→ initial_scan after step 1): scanner retries automatically
         logger.info("ResonanceScanThread finished after %d steps", step)

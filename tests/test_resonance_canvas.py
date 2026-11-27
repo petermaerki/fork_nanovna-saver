@@ -46,6 +46,23 @@ def canvas(monkeypatch):
     app.processEvents()
 
 
+def test_main_window_omits_manual_swr_zoom_controls(canvas, monkeypatch):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    monkeypatch.setattr(NanoVNASaver, "auto_connect", lambda _: None)
+    window = NanoVNASaver()
+    labels = [label.text() for label in window.findChildren(QLabel)]
+    buttons = [button.text() for button in window.findChildren(QPushButton)]
+    groups = [group.title() for group in window.findChildren(QGroupBox)]
+
+    assert "Zoom range +/- Hz:" not in labels
+    assert "Zoom segments:" not in labels
+    assert "Optional: Sweep Zoom to min SWR" not in buttons
+    assert "Track Resonance" in groups
+    assert "Full Scan  and Save .s1p" in groups
+    window.deleteLater()
+
+
 @pytest.mark.parametrize("circle_ok", [False, True])
 @pytest.mark.parametrize(
     ("state", "color"),
@@ -367,6 +384,7 @@ def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeyp
         charts_tabs=tabs,
         _resonance_scan_thread=None,
         _on_resonance_step=Mock(),
+        _on_resonance_step_ready=Mock(),
         saveData=Mock(),
         dataUpdated=Mock(side_effect=lambda: clock.__setitem__(0, clock[0] + 0.02)),
         sweep_control=Mock(),
@@ -506,13 +524,88 @@ def test_resonance_thread_applies_live_averaging_between_steps(canvas, monkeypat
     monkeypatch.setattr(scanner, "step", step)
     factory = Mock(return_value=scanner)
     monkeypatch.setattr(worker, "NanoVnaResonanceScanner", factory)
-    thread.step_done.connect(results.append)
+    thread.step_done.connect(
+        lambda producer: results.append(producer.take_latest_result()[0])
+    )
     thread.run()
 
     assert [result.averaged_sweeps for result in results] == [1, 1, 2]
     for result, expected in zip(results, (0.1, 0.3, 0.4)):
         np.testing.assert_allclose(result.gamma, expected)
     factory.assert_called_once()
+
+
+def test_resonance_thread_coalesces_results_while_ui_is_busy(canvas, monkeypatch):
+    worker = import_module("NanoVNASaver.vna_resonance.resonance_worker")
+    thread = worker.ResonanceScanThread(SimpleNamespace(), 1.5e6, 60e6, 1.0679)
+    results = []
+    count = 0
+
+    def step():
+        nonlocal count
+        count += 1
+        result = _swr_result(f_res=7e6 + count)
+        if count == 100:
+            thread.stop()
+        return result
+
+    monkeypatch.setattr(
+        worker, "NanoVnaResonanceScanner", Mock(return_value=Mock(step=step))
+    )
+    thread.step_done.connect(
+        lambda producer: results.append(producer.take_latest_result()[0]),
+        Qt.ConnectionType.QueuedConnection,
+    )
+    thread.start()
+    assert thread.wait(5000)
+    QApplication.instance().processEvents()
+
+    assert len(results) == 1
+    assert results[0].f_res == 7e6 + 100
+
+    thread._publish_result(_swr_result(f_res=7.1e6))
+    QApplication.instance().processEvents()
+    assert len(results) == 2
+    assert results[-1].f_res == 7.1e6
+
+
+def test_resonance_retains_first_good_time_when_result_is_superseded(
+    canvas, monkeypatch
+):
+    worker = import_module("NanoVNASaver.vna_resonance.resonance_worker")
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    thread = worker.ResonanceScanThread(SimpleNamespace(), 1.5e6, 60e6, 1.0679)
+    window = SimpleNamespace(
+        _resonance_scan_thread=thread,
+        _resonance_search_started_at=100.0,
+        _resonance_time_to_good=None,
+        _on_resonance_step=Mock(),
+    )
+    monkeypatch.setattr(worker, "monotonic", lambda: 102.0)
+    thread._publish_result(_swr_result())
+    latest = _swr_result(state_after=ScanState.ZOOM_SCAN)
+    thread._publish_result(latest)
+
+    NanoVNASaver._on_resonance_step_ready(window, thread)
+
+    assert window._resonance_time_to_good == 2.0
+    window._on_resonance_step.assert_called_once_with(latest)
+
+
+def test_resonance_ignores_notifications_from_stopped_search(canvas):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    old_thread = Mock()
+    window = SimpleNamespace(
+        _resonance_scan_thread=Mock(),
+        _on_resonance_step=Mock(),
+    )
+
+    NanoVNASaver._on_resonance_step_ready(window, old_thread)
+
+    old_thread.take_latest_result.assert_not_called()
+    window._on_resonance_step.assert_not_called()
 
 
 def test_resonance_thread_passes_live_controls(canvas, monkeypatch):

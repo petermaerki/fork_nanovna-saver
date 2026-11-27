@@ -507,27 +507,6 @@ class NanoVNASaver(QWidget):
         )
         self.resonance_canvas.controls_layout.addStretch()
 
-        zoom_range_layout = QtWidgets.QHBoxLayout()
-        zoom_range_layout.addWidget(QtWidgets.QLabel("Zoom range +/- Hz:"))
-        self.inp_zoom_range = QtWidgets.QLineEdit("1000000")
-        self.inp_zoom_range.setFixedWidth(80)
-        zoom_range_layout.addWidget(self.inp_zoom_range)
-        zoom_range_layout.addStretch()
-        left_column.addLayout(zoom_range_layout)
-
-        zoom_segments_layout = QtWidgets.QHBoxLayout()
-        zoom_segments_layout.addWidget(QtWidgets.QLabel("Zoom segments:"))
-        self.inp_zoom_segments = QtWidgets.QLineEdit("50")
-        self.inp_zoom_segments.setFixedWidth(50)
-        zoom_segments_layout.addWidget(self.inp_zoom_segments)
-        zoom_segments_layout.addStretch()
-        left_column.addLayout(zoom_segments_layout)
-
-        btn_zoom = QtWidgets.QPushButton("Optional: Sweep Zoom to min SWR")
-        btn_zoom.setMinimumHeight(20)
-        btn_zoom.clicked.connect(self.sweep_zoom_swr)
-        left_column.addWidget(btn_zoom)
-
         ###############################################################
         # TDR
         ###############################################################
@@ -704,7 +683,9 @@ class NanoVNASaver(QWidget):
             )
             self._debug_search_dir = None
             self._resonance_step_count = 0
-            self._resonance_scan_thread.step_done.connect(self._on_resonance_step)
+            self._resonance_scan_thread.step_done.connect(
+                self._on_resonance_step_ready
+            )
             self._resonance_scan_thread.scan_error.connect(
                 lambda msg: QtWidgets.QMessageBox.warning(self, "Resonance scan error", msg)
             )
@@ -726,6 +707,22 @@ class NanoVNASaver(QWidget):
             self.resonance_canvas.clear()
             self.lbl_resonance_state.setText("—")
             self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
+
+    def _on_resonance_step_ready(self, thread: ResonanceScanThread) -> None:
+        if thread is not self._resonance_scan_thread:
+            return
+        result, first_good_at = thread.take_latest_result()
+        if result is None:
+            return
+        if (
+            first_good_at is not None
+            and self._resonance_time_to_good is None
+            and self._resonance_search_started_at is not None
+        ):
+            self._resonance_time_to_good = (
+                first_good_at - self._resonance_search_started_at
+            )
+        self._on_resonance_step(result)
 
     def _on_resonance_step(self, result: "ScanResult") -> None:
         # Capture first GOOD before rendering or debug exports add latency.
@@ -865,26 +862,6 @@ class NanoVNASaver(QWidget):
         except IOError as e:
             logger.exception("Error saving %s: %s", filename, e)
             QtWidgets.QMessageBox.warning(self, "Save error", str(e))
-
-    def sweep_zoom_swr(self):
-        self._snap_marker1_to_min_swr = True
-        self.sweep_settings_window.update_logarithmic(False)
-        try:
-            half = int(self.inp_zoom_range.text())
-        except ValueError:
-            half = 1_000_000
-        try:
-            segments = int(self.inp_zoom_segments.text())
-        except ValueError:
-            segments = 5
-        if not self.data.s11:
-            return
-        center = min(self.data.s11, key=lambda d: d.vswr).freq
-        start = max(100_000, center - half)
-        self.sweep_control.set_start(start)
-        self.sweep_control.set_end(start + 2 * half)
-        self.sweep_control.set_segments(segments)
-        self.sweep_start()
 
     def auto_connect(
         self,

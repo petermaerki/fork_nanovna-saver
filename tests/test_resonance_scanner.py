@@ -1,6 +1,7 @@
 """Tests for the resonance scanner using raw S1P measurement files."""
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -250,6 +251,30 @@ def test_zoom_quarters_spacing_without_bandwidth_estimate(monkeypatch):
         assert 8 <= len(result.grid) <= 16
         assert result.state_after == ScanState.ZOOM_SCAN
         assert scanner._f_lo < 7e6 < scanner._f_hi
+
+
+def test_zoom_accepts_recorded_broad_resonance(monkeypatch):
+    source = FileDataSource(
+        Path(__file__).parent / "data" / "resonance_broad_21mhz.s1p"
+    )
+    scanner = ResonanceScanner(source)
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._tau_best = 66.95325863767681e-9
+    grid = source._freqs
+    gamma = source.measure(grid)
+    cfg = SweepConfig(1, len(grid), [grid[0]], [grid[-1]], 1.01)
+    monkeypatch.setattr(scanner, "_measure", lambda: (cfg, grid, gamma))
+
+    result = scanner.step()
+
+    assert result.bint_est == pytest.approx(640_845, abs=100)
+    assert result.bint_est is not None
+    assert result.f_res is not None
+    assert result.bint_est > 0.02 * result.f_res
+    assert result.state_after == ScanState.ZOOM_SCAN
+    monkeypatch.delattr(scanner, "_measure")
+    assert scanner.step().state_after == ScanState.GOOD_SCAN
+    assert scanner.step().state_after == ScanState.GOOD_SCAN
 
 
 def test_zoom_adapts_independently_then_switches_to_ui_good_points(monkeypatch):

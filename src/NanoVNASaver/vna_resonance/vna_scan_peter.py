@@ -30,7 +30,8 @@ Changing avg keeps the newest raw sweeps that fit in the updated window.
 Zoom targets a quarter of the measured raster spacing (8-101 points), stopping
 at Bint/5 when the current window is bandwidth-based.
 Its window preserves the previous raster uncertainty and enough samples for
-detection. Good requires five samples per estimated bandwidth.
+detection. Good requires five samples per estimated bandwidth. Bandwidth
+estimates are not limited to a fixed fraction of the resonance frequency.
 The pts target (4-101, default GOOD_PTS) applies only in good_scan.
 Good windows target a 270-degree arc; zoom retains an extra bandwidth margin.
 
@@ -42,7 +43,8 @@ Test output
 Search debug output
 -------------------
 Set debug_save_search_svg = True to save one test-style SVG and the displayed
-S11 data as S1P for every search sweep, under debug_search_output/<timestamp>/.
+S11 data as S1P for each displayed sweep, under debug_search_output/<timestamp>/.
+Sweeps superseded while the UI is busy are not displayed or saved.
 Without a valid circle, the SVG shows phase/SWR; otherwise it shows Smith/SWR.
     tests/<stem>/02_zoom_scan_...
     ...  (stops at first good_scan step, inclusive)
@@ -81,7 +83,7 @@ _ZOOM_POINTS_PER_BINT: int = 5
 GOOD_PTS_MIN: int = 4
 GOOD_PTS_MAX: int = 101
 GOOD_PTS: int = 12 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
-debug_save_search_svg: bool = False
+debug_save_search_svg: bool = True
 MIN_STEP_RATIO: float = 1.0001
 
 _PHASE_STEP_THRESHOLD: float = 0.05
@@ -271,14 +273,13 @@ def _estimate_bint(
     grid: np.ndarray,
     gamma_grid: np.ndarray,
     tau_s: float,
-    f_res: float,
 ) -> float | None:
     if not _circle_feasible(gamma_grid):
         return None
     try:
         gamma_corr = gamma_grid * np.exp(1j * 4.0 * np.pi * grid * tau_s)
         _, bint = _compute_fres_bint(grid, gamma_corr)
-        if not (0 < bint < 0.02 * f_res):
+        if not (math.isfinite(bint) and bint > 0):
             return None
         return float(bint)
     except (ValueError, FloatingPointError, np.linalg.LinAlgError, ZeroDivisionError):
@@ -380,7 +381,7 @@ class ResonanceScanner:
             self._zoom_grid_spacing = _grid_spacing_at(grid, f_res)
 
         bint_est = (
-            _estimate_bint(grid, gamma, self._tau_best, self._f_res)
+            _estimate_bint(grid, gamma, self._tau_best)
             if self._f_res is not None and self._tau_best is not None
             else None
         )
@@ -433,7 +434,7 @@ class ResonanceScanner:
             self._f_res = f_res
 
         bint_est = (
-            _estimate_bint(grid, gamma, self._tau_best, self._f_res)
+            _estimate_bint(grid, gamma, self._tau_best)
             if self._f_res is not None and self._tau_best is not None
             else None
         )
@@ -461,7 +462,7 @@ class ResonanceScanner:
             gamma, averaged_sweeps = self._average_good_sweeps(grid, gamma)
             f_res = _detect(grid, gamma)
             bint_est = (
-                _estimate_bint(grid, gamma, self._tau_best, f_res)
+                _estimate_bint(grid, gamma, self._tau_best)
                 if f_res is not None and self._tau_best is not None
                 else None
             )

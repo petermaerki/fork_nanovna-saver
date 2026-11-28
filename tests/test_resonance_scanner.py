@@ -9,7 +9,10 @@ import numpy as np
 import pytest
 
 from NanoVNASaver.vna_resonance import vna_scan_peter
-from NanoVNASaver.vna_resonance.resonance_worker import NanoVnaResonanceScanner
+from NanoVNASaver.vna_resonance.resonance_worker import (
+    NanoVnaDataSource,
+    NanoVnaResonanceScanner,
+)
 from NanoVNASaver.vna_resonance.utils import RAW_DATA_DIR, SweepConfig
 from NanoVNASaver.vna_resonance.vna_scan_peter import (
     DataSource,
@@ -191,6 +194,54 @@ def test_hardware_scan_can_increase_points_after_a_small_segment():
         assert vna.datapoints == 31
         assert len(grid) == len(gamma) == 31
     assert vna.setSweep.call_count == 2
+
+
+def test_hardware_source_defaults_to_30mhz_when_device_max_is_unknown():
+    source = NanoVnaDataSource(
+        SimpleNamespace(vna=SimpleNamespace(sweep_max_freq_hz=0))
+    )
+
+    assert source.f_max_hz == 30_000_000.0
+
+
+def test_hardware_scan_reduces_step_ratio_until_minimum_and_restores_ui_value():
+    vna = SimpleNamespace(
+        datapoints=9,
+        sweep_points_max=101,
+        sweep_max_freq_hz=60e6,
+        setSweep=Mock(),
+    )
+    scanner = NanoVnaResonanceScanner(
+        SimpleNamespace(vna=vna), 1.5e6, 60e6, 1.0679
+    )
+
+    for failed_searches in range(1, 10):
+        if failed_searches == 3:
+            scanner._state = ScanState.ZOOM_SCAN
+            scanner._step_zoom = lambda: SimpleNamespace(
+                state_before=ScanState.ZOOM_SCAN,
+                state_after=ScanState.INITIAL_SCAN,
+            )
+        else:
+            scanner._state = ScanState.INITIAL_SCAN
+            scanner._step_initial = lambda: SimpleNamespace(
+                state_before=ScanState.INITIAL_SCAN,
+                state_after=ScanState.INITIAL_SCAN,
+            )
+        scanner.step()
+        scanner._reset()
+        assert scanner._step_ratio == pytest.approx(
+            max(1.02, 1.0679 - 0.01 * failed_searches)
+        )
+
+    scanner._state = ScanState.ZOOM_SCAN
+    scanner._step_zoom = lambda: SimpleNamespace(
+        state_before=ScanState.ZOOM_SCAN,
+        state_after=ScanState.GOOD_SCAN,
+    )
+    scanner.step()
+    scanner._reset()
+    assert scanner._step_ratio == pytest.approx(1.0679)
 
 
 @pytest.fixture

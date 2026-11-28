@@ -89,7 +89,7 @@ _ZOOM_POINTS_PER_BINT: int = 5
 GOOD_PTS_MIN: int = 4
 GOOD_PTS_MAX: int = 101
 GOOD_PTS: int = 12 # 30 Gerade zahl ist gut dann hat es ein Punkt bei der Resonanz.
-debug_save_search_svg: bool = True
+debug_save_search_svg: bool = False
 MIN_STEP_RATIO: float = 1.0001
 
 _PHASE_STEP_THRESHOLD: float = 0.05

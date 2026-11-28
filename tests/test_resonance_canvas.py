@@ -420,7 +420,7 @@ def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeyp
         worker=Mock(isRunning=Mock(return_value=False)),
         vna=Mock(connected=Mock(return_value=True)),
         inp_resonance_f_min_hz=QLineEdit("1500000"),
-        inp_resonance_f_max_hz=QLineEdit("60000000"),
+        inp_resonance_f_max_hz=QLineEdit("30000000"),
         inp_resonance_step_ratio=QLineEdit("1.0679"),
         inp_resonance_avg=QLineEdit("7"),
         inp_resonance_pts=Mock(value=Mock(return_value=12)),

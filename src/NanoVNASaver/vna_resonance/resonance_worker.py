@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RETRIES = 5
+_STEP_RATIO_REDUCTION = 0.01
+_MIN_STEP_RATIO_AFTER_FAILURES = 1.02
 
 
 def _vna_grid(cfg: SweepConfig) -> np.ndarray:
@@ -47,7 +49,7 @@ class NanoVnaDataSource(DataSource):
     @property
     def f_max_hz(self) -> float:
         freq = self._app.vna.sweep_max_freq_hz
-        return float(freq) if freq else 300_000_000.0
+        return float(freq) if freq else 30_000_000.0
 
     def measure(self, freqs_hz: np.ndarray) -> np.ndarray:  # noqa: ARG002
         raise NotImplementedError("Use measure_segmented")
@@ -81,7 +83,7 @@ class NanoVnaDataSource(DataSource):
 
 
 class NanoVnaResonanceScanner(ResonanceScanner):
-    """ResonanceScanner wired to NanoVNA hardware with user-defined parameters."""
+    """Hardware scanner that retries failed searches with a denser initial scan."""
 
     def __init__(
         self,
@@ -97,6 +99,7 @@ class NanoVnaResonanceScanner(ResonanceScanner):
         self._f_min_user = f_min_hz
         self._f_max_user = f_max_hz
         self._step_ratio_user = step_ratio
+        self._failed_searches = 0
         super().__init__(NanoVnaDataSource(app), avg=avg, pts=pts)
 
     def _reset(self) -> None:
@@ -104,6 +107,26 @@ class NanoVnaResonanceScanner(ResonanceScanner):
         self._f_lo = max(self._f_min_user, self._source.f_min_hz)
         self._f_hi = min(self._f_max_user, self._source.f_max_hz)
         self._step_ratio = self._step_ratio_user
+        if self._step_ratio_user > _MIN_STEP_RATIO_AFTER_FAILURES:
+            self._step_ratio = max(
+                _MIN_STEP_RATIO_AFTER_FAILURES,
+                self._step_ratio_user
+                - _STEP_RATIO_REDUCTION * self._failed_searches,
+            )
+
+    def step(self) -> ScanResult:
+        result = super().step()
+        if result.state_after == ScanState.GOOD_SCAN:
+            self._failed_searches = 0
+        elif (
+            result.state_before == ScanState.INITIAL_SCAN
+            and result.state_after == ScanState.INITIAL_SCAN
+        ) or (
+            result.state_before == ScanState.ZOOM_SCAN
+            and result.state_after == ScanState.INITIAL_SCAN
+        ):
+            self._failed_searches += 1
+        return result
 
     def _measure(self) -> tuple[SweepConfig, np.ndarray, np.ndarray]:
         """Optimize against device capacity, not the previous segment size."""

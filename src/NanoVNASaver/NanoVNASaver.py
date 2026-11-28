@@ -453,7 +453,7 @@ class NanoVNASaver(QWidget):
         self.inp_resonance_f_min_hz.setFixedWidth(70)
         resonance_freq_layout.addWidget(self.inp_resonance_f_min_hz)
         resonance_freq_layout.addWidget(QtWidgets.QLabel("f_max_Hz:"))
-        self.inp_resonance_f_max_hz = QtWidgets.QLineEdit("60000000.0")
+        self.inp_resonance_f_max_hz = QtWidgets.QLineEdit("30000000.0")
         self.inp_resonance_f_max_hz.setFixedWidth(70)
         resonance_freq_layout.addWidget(self.inp_resonance_f_max_hz)
         resonance_freq_layout.addWidget(QtWidgets.QLabel("f_set_Hz:"))

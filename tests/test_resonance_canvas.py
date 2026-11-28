@@ -60,6 +60,20 @@ def test_main_window_omits_manual_swr_zoom_controls(canvas, monkeypatch):
     assert "Optional: Sweep Zoom to min SWR" not in buttons
     assert "Track Resonance" in groups
     assert "Full Scan  and Save .s1p" in groups
+    track_box = next(
+        group for group in window.findChildren(QGroupBox)
+        if group.title() == "Track Resonance"
+    )
+    state_row = track_box.layout().itemAt(3).layout()
+    assert state_row.indexOf(window.lbl_resonance_tau) > state_row.indexOf(
+        window.lbl_resonance_state
+    ) >= 0
+    assert window.lbl_resonance_tau.text() == "—"
+    search_row = track_box.layout().itemAt(0).layout()
+    assert search_row.indexOf(window.inp_resonance_refresh_ms) > search_row.indexOf(
+        window.chk_fast_vna
+    ) >= 0
+    assert window.inp_resonance_refresh_ms.value() == 0
     window.deleteLater()
 
 
@@ -412,6 +426,7 @@ def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeyp
         inp_resonance_pts=Mock(value=Mock(return_value=12)),
         chk_search_resonance=checkbox,
         lbl_resonance_state=QLabel(),
+        lbl_resonance_tau=QLabel("—"),
         resonance_canvas=canvas,
         charts_tabs=tabs,
         _resonance_scan_thread=None,
@@ -442,6 +457,7 @@ def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeyp
         window, _swr_result(state_after=ScanState.ZOOM_SCAN)
     )
     assert "time to good" not in window.lbl_resonance_state.text()
+    assert window.lbl_resonance_tau.text() == "0.00 ns"
     clock[0] = 100.34
     NanoVNASaver._on_resonance_step(window, _swr_result())
     assert window.lbl_resonance_state.text() == (
@@ -450,10 +466,20 @@ def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeyp
     clock[0] = 110.0
     averaged = _swr_result()
     averaged.averaged_sweeps = 2
+    averaged.tau_s = 30e-9
     NanoVNASaver._on_resonance_step(window, averaged)
     assert window.lbl_resonance_state.text() == (
         "good_scan 1seg 31pts avg=2 (time to good 0.34 s)"
     )
+    saved_state = window.lbl_resonance_state.text()
+    saved_style = window.lbl_resonance_state.styleSheet()
+    saved_artists = [
+        tuple(ax.get_children())
+        for ax in (
+            canvas._ax_smith, canvas._ax_swr, canvas._ax_info,
+            canvas._ax_tuning, canvas._ax_resistance,
+        )
+    ]
 
     tabs.setCurrentWidget(charts)
     checkbox.setChecked(False)
@@ -462,13 +488,29 @@ def test_search_selects_tab_and_times_first_good_from_each_click(canvas, monkeyp
     thread.wait.assert_called_once()
     assert window._resonance_search_started_at is None
     assert window._resonance_time_to_good is None
+    assert window.lbl_resonance_state.text() == saved_state
+    assert window.lbl_resonance_state.styleSheet() == saved_style
+    assert window.lbl_resonance_tau.text() == "30.00 ns"
+    assert canvas._last_result is averaged
+    assert saved_artists == [
+        tuple(ax.get_children())
+        for ax in (
+            canvas._ax_smith, canvas._ax_swr, canvas._ax_info,
+            canvas._ax_tuning, canvas._ax_resistance,
+        )
+    ]
 
     clock[0] = 200.0
+    window._last_good_refresh_at = 110.0
     checkbox.setChecked(True)
     assert window._resonance_time_to_good is None
+    assert window._last_good_refresh_at is None
     clock[0] = 200.52
-    NanoVNASaver._on_resonance_step(window, _swr_result())
+    restarted_result = _swr_result()
+    NanoVNASaver._on_resonance_step(window, restarted_result)
     assert window.lbl_resonance_state.text().endswith("(time to good 0.52 s)")
+    assert window.lbl_resonance_tau.text() == "0.00 ns"
+    assert canvas._last_result is restarted_result
     checkbox.setChecked(False)
     canvas.setParent(None)
 
@@ -625,6 +667,52 @@ def test_resonance_retains_first_good_time_when_result_is_superseded(
     window._on_resonance_step.assert_called_once_with(latest)
 
 
+def test_good_scan_refresh_interval_skips_fast_results(canvas, monkeypatch):
+    main_window = import_module("NanoVNASaver.NanoVNASaver")
+    clock = [10.0]
+    monkeypatch.setattr(main_window, "monotonic", lambda: clock[0])
+    refresh_ms = Mock(value=Mock(return_value=1000))
+    thread = Mock()
+    window = SimpleNamespace(
+        _resonance_scan_thread=thread,
+        _resonance_search_started_at=9.0,
+        _resonance_time_to_good=None,
+        _last_good_refresh_at=None,
+        inp_resonance_refresh_ms=refresh_ms,
+        _on_resonance_step=Mock(),
+    )
+
+    def publish(result):
+        thread.take_latest_result.return_value = (result, 9.5)
+        main_window.NanoVNASaver._on_resonance_step_ready(window, thread)
+
+    first = _swr_result(state_before=ScanState.ZOOM_SCAN)
+    publish(first)
+    assert window._resonance_time_to_good == 0.5
+    clock[0] = 10.5
+    publish(_swr_result())
+    window._on_resonance_step.assert_called_once_with(first)
+
+    clock[0] = 11.0
+    at_limit = _swr_result()
+    publish(at_limit)
+    assert window._on_resonance_step.call_args_list == [call(first), call(at_limit)]
+
+    clock[0] = 11.1
+    zoom = _swr_result(state_after=ScanState.ZOOM_SCAN)
+    publish(zoom)
+    transition = _swr_result(state_before=ScanState.ZOOM_SCAN)
+    publish(transition)
+    assert window._on_resonance_step.call_args_list[-2:] == [
+        call(zoom), call(transition)
+    ]
+
+    refresh_ms.value.return_value = 0
+    latest = _swr_result()
+    publish(latest)
+    window._on_resonance_step.assert_called_with(latest)
+
+
 def test_resonance_ignores_notifications_from_stopped_search(canvas):
     from NanoVNASaver.NanoVNASaver import NanoVNASaver
 
@@ -688,6 +776,7 @@ def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
         resonance_canvas=canvas,
         sweep_control=Mock(),
         lbl_resonance_state=QLabel(),
+        lbl_resonance_tau=QLabel(),
         _resonance_step_count=0,
         _resonance_search_started_at=None,
         _resonance_time_to_good=None,
@@ -702,6 +791,31 @@ def test_resonance_state_shows_actual_averaging(canvas, averaged_sweeps):
     assert "#00cc44" in window.lbl_resonance_state.styleSheet()
 
 
+@pytest.mark.parametrize(
+    ("tau_s", "expected"), [(30.25e-9, "30.25 ns"), (0.0, "0.00 ns"), (None, "—")]
+)
+def test_resonance_shows_cable_delay(canvas, tau_s, expected):
+    from NanoVNASaver.NanoVNASaver import NanoVNASaver
+
+    window = SimpleNamespace(
+        saveData=Mock(),
+        dataUpdated=Mock(),
+        resonance_canvas=canvas,
+        sweep_control=Mock(),
+        lbl_resonance_state=QLabel(),
+        lbl_resonance_tau=QLabel(),
+        _resonance_step_count=0,
+        _resonance_search_started_at=None,
+        _resonance_time_to_good=None,
+    )
+    result = _swr_result()
+    result.tau_s = tau_s
+
+    NanoVNASaver._on_resonance_step(window, result)
+
+    assert window.lbl_resonance_tau.text() == expected
+
+
 def test_search_debug_saves_svg_and_matching_s1p_for_each_sweep(
     canvas, monkeypatch, tmp_path
 ):
@@ -713,6 +827,7 @@ def test_search_debug_saves_svg_and_matching_s1p_for_each_sweep(
         resonance_canvas=canvas,
         sweep_control=Mock(),
         lbl_resonance_state=QLabel(),
+        lbl_resonance_tau=QLabel(),
         _resonance_step_count=0,
         _debug_search_dir=None,
         _resonance_search_started_at=None,
@@ -769,7 +884,7 @@ def test_search_debug_reports_save_errors(
         )
     window = SimpleNamespace(
         saveData=Mock(), dataUpdated=Mock(), resonance_canvas=canvas,
-        sweep_control=Mock(), lbl_resonance_state=QLabel(),
+        sweep_control=Mock(), lbl_resonance_state=QLabel(), lbl_resonance_tau=QLabel(),
         _resonance_step_count=0, _debug_search_dir=tmp_path,
         _resonance_search_started_at=None, _resonance_time_to_good=None,
     )

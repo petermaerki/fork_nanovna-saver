@@ -38,6 +38,7 @@ coverage.xml
 .pytest_cache/
 /debug_search_output/
 /full_scan_peter/
+/vna_resonance_output/
 
 # Build and docs folder/files
 build/*

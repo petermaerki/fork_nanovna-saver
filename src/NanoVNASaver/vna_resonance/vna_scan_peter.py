@@ -44,7 +44,9 @@ Search debug output
 -------------------
 Set debug_save_search_svg = True to save one test-style SVG and the displayed
 S11 data as S1P for each displayed sweep, under debug_search_output/<timestamp>/.
-Sweeps superseded while the UI is busy are not displayed or saved.
+Sweeps superseded while the UI is busy or skipped by the good_scan refresh
+interval are not displayed or saved. The refresh interval does not slow scans
+or change the averaging and tracking.
 Without a valid circle, the SVG shows phase/SWR; otherwise it shows Smith/SWR.
     tests/<stem>/02_zoom_scan_...
     ...  (stops at first good_scan step, inclusive)

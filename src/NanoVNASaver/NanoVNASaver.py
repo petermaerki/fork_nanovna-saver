@@ -117,6 +117,7 @@ class NanoVNASaver(QWidget):
         self._resonance_scan_thread: ResonanceScanThread | None = None
         self._resonance_search_started_at: float | None = None
         self._resonance_time_to_good: float | None = None
+        self._last_good_refresh_at: float | None = None
         self._debug_search_dir: Path | None = None
         self._resonance_step_count = 0
 
@@ -424,6 +425,13 @@ class NanoVNASaver(QWidget):
         resonance_search_layout = QtWidgets.QHBoxLayout()
         resonance_search_layout.addWidget(self.chk_search_resonance)
         resonance_search_layout.addWidget(self.chk_fast_vna)
+        resonance_search_layout.addWidget(QtWidgets.QLabel("refresh min ms:"))
+        self.inp_resonance_refresh_ms = QtWidgets.QSpinBox()
+        self.inp_resonance_refresh_ms.setRange(0, 2_147_483_647)
+        self.inp_resonance_refresh_ms.setToolTip(
+            "Minimum time between good scan display updates (0 = unlimited)."
+        )
+        resonance_search_layout.addWidget(self.inp_resonance_refresh_ms)
         resonance_search_layout.addStretch()
         track_layout.addLayout(resonance_search_layout)
 
@@ -499,6 +507,10 @@ class NanoVNASaver(QWidget):
         resonance_state_layout = QtWidgets.QHBoxLayout()
         resonance_state_layout.addWidget(QtWidgets.QLabel("state:"))
         resonance_state_layout.addWidget(self.lbl_resonance_state)
+        resonance_state_layout.addWidget(QtWidgets.QLabel("tau:"))
+        self.lbl_resonance_tau = QtWidgets.QLabel("—")
+        self.lbl_resonance_tau.setToolTip("Estimated one-way cable delay")
+        resonance_state_layout.addWidget(self.lbl_resonance_tau)
         resonance_state_layout.addStretch()
         track_layout.addLayout(resonance_state_layout)
 
@@ -662,6 +674,7 @@ class NanoVNASaver(QWidget):
         if checked:
             self._resonance_search_started_at = monotonic()
             self._resonance_time_to_good = None
+            self._last_good_refresh_at = None
             if self.worker.isRunning():
                 QtWidgets.QMessageBox.warning(
                     self,
@@ -711,9 +724,6 @@ class NanoVNASaver(QWidget):
                 self._resonance_scan_thread = None
                 thread.stop()
                 thread.wait()  # block until the running measurement finishes
-            self.resonance_canvas.clear()
-            self.lbl_resonance_state.setText("—")
-            self.lbl_resonance_state.setStyleSheet("color: #888888; font-style: italic;")
 
     def _on_resonance_step_ready(self, thread: ResonanceScanThread) -> None:
         if thread is not self._resonance_scan_thread:
@@ -729,6 +739,18 @@ class NanoVNASaver(QWidget):
             self._resonance_time_to_good = (
                 first_good_at - self._resonance_search_started_at
             )
+        if result.state_after == ScanState.GOOD_SCAN:
+            now = monotonic()
+            if (
+                result.state_before == ScanState.GOOD_SCAN
+                and self._last_good_refresh_at is not None
+                and now - self._last_good_refresh_at
+                < self.inp_resonance_refresh_ms.value() / 1000
+            ):
+                return
+            self._last_good_refresh_at = now
+        else:
+            self._last_good_refresh_at = None
         self._on_resonance_step(result)
 
     def _on_resonance_step(self, result: "ScanResult") -> None:
@@ -794,6 +816,9 @@ class NanoVNASaver(QWidget):
         self.lbl_resonance_state.setText(state_text)
         self.lbl_resonance_state.setStyleSheet(
             f"color: {color}; font-style: italic;"
+        )
+        self.lbl_resonance_tau.setText(
+            f"{result.tau_s * 1e9:.2f} ns" if result.tau_s is not None else "—"
         )
 
         logger.info(

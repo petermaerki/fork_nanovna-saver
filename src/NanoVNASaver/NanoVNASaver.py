@@ -67,9 +67,10 @@ from .Settings.Bands import BandsModel
 from .Settings.Sweep import Sweep
 from .SweepWorker import SweepWorker
 from .Touchstone import Touchstone
+from .vna_resonance import vna_scan_peter
 from .vna_resonance.resonance_canvas import ResonanceCanvas
 from .vna_resonance.resonance_worker import ResonanceScanThread
-from .vna_resonance import vna_scan_peter
+from .vna_resonance.serial_log import SERIAL_LOG
 from .vna_resonance.utils import DEBUG_SEARCH_DIR
 from .vna_resonance.vna_scan_peter import ScanResult, ScanState
 from .Windows import (
@@ -671,6 +672,7 @@ class NanoVNASaver(QWidget):
             self._resonance_scan_thread.set_points(self.inp_resonance_pts.value())
 
     def _on_search_resonance_toggled(self, checked: bool) -> None:
+        SERIAL_LOG.comment(f"_on_search_resonance_toggled({checked=})")
         if checked:
             self._resonance_search_started_at = monotonic()
             self._resonance_time_to_good = None

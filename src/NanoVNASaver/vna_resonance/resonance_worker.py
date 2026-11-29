@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
-from .utils import SweepConfig, grid as _compute_grid
+from .serial_log import SERIAL_LOG
+from .utils import SweepConfig
+from .utils import grid as _compute_grid
 from .vna_scan_peter import (
-    DataSource,
     GOOD_PTS_MAX,
     GOOD_PTS_MIN,
+    DataSource,
     ResonanceScanner,
     ScanResult,
     ScanState,
@@ -51,7 +53,7 @@ class NanoVnaDataSource(DataSource):
         freq = self._app.vna.sweep_max_freq_hz
         return float(freq) if freq else 30_000_000.0
 
-    def measure(self, freqs_hz: np.ndarray) -> np.ndarray:  # noqa: ARG002
+    def measure(self, freqs_hz: np.ndarray) -> np.ndarray:
         raise NotImplementedError("Use measure_segmented")
 
     def measure_segmented(self, cfg: SweepConfig) -> np.ndarray:
@@ -60,15 +62,18 @@ class NanoVnaDataSource(DataSource):
         Sets vna.datapoints = cfg.points_per_segment so the hardware returns
         exactly the frequencies in the computed grid (start → stop per segment).
         """
+        SERIAL_LOG.comment("measure_segmented()")
         vna = self._app.vna
         if vna.datapoints != cfg.points_per_segment:
             vna.datapoints = cfg.points_per_segment
 
         parts: list[np.ndarray] = []
         for start_hz, stop_hz in zip(cfg.segment_starts, cfg.segment_stops):
+            SERIAL_LOG.comment(f"vna.setSweep({start_hz=}, {stop_hz=}, {vna.datapoints=})")
             vna.setSweep(int(start_hz), int(stop_hz))
             vals: list[complex] = []
             for attempt in range(_RETRIES):
+                SERIAL_LOG.comment(f"vna.readValues({attempt=})")
                 vals = vna.readValues("data 0")
                 if len(vals) == cfg.points_per_segment:
                     break
@@ -130,6 +135,7 @@ class NanoVnaResonanceScanner(ResonanceScanner):
 
     def _measure(self) -> tuple[SweepConfig, np.ndarray, np.ndarray]:
         """Optimize against device capacity, not the previous segment size."""
+        SERIAL_LOG.comment("NanoVnaResonanceScanner._measure()")
         max_pts = self._app.vna.sweep_points_max
         cfg = _compute_grid(
             self._f_lo,
@@ -217,6 +223,7 @@ class ResonanceScanThread(QThread):
                 scanner.set_averaging(self._avg)
                 if self._pts is not None:
                     scanner.set_points(self._pts)
+                SERIAL_LOG.comment(f"scanner.step({step=})")
                 result: ScanResult = scanner.step()
             except Exception as exc:  # pylint: disable=broad-except
                 logger.exception("Resonance scan error: %s", exc)

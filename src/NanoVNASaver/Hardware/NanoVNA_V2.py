@@ -22,6 +22,7 @@ from struct import pack, unpack_from
 from time import sleep
 
 from ..utils import Version
+from ..vna_resonance.serial_log import SERIAL_LOG
 from .Serial import Interface
 from .VNA import VNA
 
@@ -109,6 +110,7 @@ class NanoVNA_V2(VNA):
             tty.setraw(self.serial.fd or 0)
 
         # reset protocol to known state
+        SERIAL_LOG.comment("Reset NanoVNA-V2 protocol state")
         with self.serial.lock:
             self.serial.write(pack("<Q", 0))
             sleep(self._reset_sleep)
@@ -132,6 +134,7 @@ class NanoVNA_V2(VNA):
         self.sweepStepHz = 1e6
 
         self._sweepdata: list[tuple[complex, complex]] = []
+        SERIAL_LOG.comment("Configure the initial sweep registers")
         self._updateSweep()
 
     def getCalibration(self) -> str:

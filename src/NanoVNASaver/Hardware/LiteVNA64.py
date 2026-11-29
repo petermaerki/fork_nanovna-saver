@@ -7,6 +7,7 @@ from PySide6.QtGui import QImage, QPixmap
 from serial import Serial, SerialException
 
 from ..utils.version import Version
+from ..vna_resonance.serial_log import SERIAL_LOG
 from .NanoVNA_V2 import (
     _ADDR_DEVICE_VARIANT,
     _ADDR_FW_MAJOR,
@@ -195,6 +196,9 @@ class LiteVNA64(NanoVNA_V2):
 
     @staticmethod
     def is_lite_vna_64(serial: Serial) -> bool:
+        SERIAL_LOG.comment(
+            "Distinguish LiteVNA64 by reading hardware and firmware IDs"
+        )
         hw_version = LiteVNA64._get_hw_revision_serial(serial)
         fw_version = LiteVNA64._get_fw_revision_serial(serial)
         return (

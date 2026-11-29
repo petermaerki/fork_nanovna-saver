@@ -25,6 +25,7 @@ import serial
 from serial.tools import list_ports
 from serial.tools.list_ports_common import ListPortInfo
 
+from ..vna_resonance.serial_log import SERIAL_LOG
 from .AVNA import AVNA
 from .JNCRadio_VNA_3G import JNCRadio_VNA_3G
 from .LiteVNA64 import LiteVNA64
@@ -142,11 +143,15 @@ def get_portinfos() -> list[str]:
 
 def get_VNA(iface: Interface) -> VNA:
     # serial_port.timeout = TIMEOUT
+    SERIAL_LOG.comment(
+        "Create the selected VNA driver; its constructor reads firmware/features"
+    )
     return NAME2DEVICE[iface.comment](iface)
 
 
 def get_comment(iface: Interface) -> str:
     logger.info("Finding correct VNA type...")
+    SERIAL_LOG.comment("Identify the device by probing its serial response")
     with iface.lock:
         vna_version = detect_version(iface)
     if vna_version == "v2":

@@ -66,3 +66,4 @@ src/NanoVNASaver/Windows/ui/about.py
 *_rc.py
 NanoVNASaver.txt
 **/*_gitignore*
+src/NanoVNASaver/vna_resonance/dataclasses_SAA2/

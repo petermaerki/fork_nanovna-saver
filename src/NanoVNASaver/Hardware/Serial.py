@@ -21,6 +21,8 @@ from threading import RLock
 
 import serial
 
+from ..vna_resonance.serial_log import SERIAL_LOG
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,6 +50,17 @@ class Interface(serial.Serial):
         self.baudrate = 115200
         self.timeout = 0.05
         self.lock = RLock()
+
+    def read(self, size: int = 1) -> bytes:
+        payload = super().read(size)
+        SERIAL_LOG.rx(payload)
+        return payload
+
+    def write(self, data: bytes) -> int:
+        written = super().write(data)
+        if written:
+            SERIAL_LOG.tx(data[:written])
+        return written
 
     def __str__(self) -> str:
         return f"{self.port} ({self.comment})"
